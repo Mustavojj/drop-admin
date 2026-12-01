@@ -108,6 +108,70 @@ class OxaPay {
   }
 }
 
+function getOxaPay() {
+  const apiKey = process.env.OXAPAY_API_KEY;
+  if (!apiKey) throw new Error('OXAPAY_API_KEY missing');
+  return new OxaPay({ apiKey, sandbox: process.env.NODE_ENV !== 'production' });
+}
+
+function sendTelegramMessage(chatId, text, options = {}) {
+  if (!process.env.BOT_TOKEN) return Promise.resolve({ ok: false });
+  return fetch(`https://api.telegram.org/bot${process.env.BOT_TOKEN}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: chatId, text, ...options })
+  }).then(r => r.json()).catch(() => ({ ok: false }));
+}
+
+async function processWithdrawalPayout(w) {
+  const userId = w.user_id;
+  try {
+    if (w.status === 'completed') return { ok: true, skipped: true, reason: 'already completed' };
+    if (!w.wallet || !w.wallet.startsWith('UQ') || w.wallet.length < 20) {
+      await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
+      return { ok: false, reason: 'invalid wallet' };
+    }
+    const amount = parseFloat(w.gram_amount);
+    if (!amount || amount <= 0) {
+      await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
+      return { ok: false, reason: 'invalid amount' };
+    }
+    const oxa = getOxaPay();
+    const payout = await oxa.createPayout({
+      toAddress: w.wallet,
+      amount,
+      currency: 'GRAM',
+      network: 'TON',
+      description: `KOP payout #${w.id} for user ${userId}`
+    });
+    if (!payout.success) {
+      await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
+      return { ok: false, reason: payout.message || 'payout failed' };
+    }
+    const trackId = payout.trackId || 'N/A';
+    const txHash = payout.txHash || null;
+    const newStatus = payout.status || 'processing';
+    await supabase.from('withdrawals').update({
+      status: newStatus === 'processing' ? 'processing' : 'completed',
+      tx_id: trackId,
+      tx_hash: txHash
+    }).eq('id', w.id);
+    sendTelegramMessage(userId,
+      `✅ <b>Withdrawal processed</b>\n\n` +
+      `Amount: <b>${amount.toFixed(5)} GRAM</b>\n` +
+      `Wallet: <code>${w.wallet}</code>\n` +
+      `TxID: <code>${trackId}</code>\n` +
+      (txHash ? `Hash: <code>${txHash}</code>\n` : '') +
+      `Status: <b>${newStatus === 'processing' ? 'Processing' : 'Completed'}</b>`,
+      { parse_mode: 'HTML' }
+    );
+    return { ok: true, trackId, txHash, status: newStatus };
+  } catch (e) {
+    await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
+    return { ok: false, reason: e.message };
+  }
+}
+
 app.post('/api/admin/auth', async (req, res) => {
   try {
     const { password } = req.body || {};
@@ -253,20 +317,56 @@ app.post('/api/admin/balance/deduct', requireAdmin, async (req, res) => {
   } catch (e) { logError('/api/admin/balance/deduct', e); res.status(500).json({ success: false, error: e.message }); }
 });
 
+app.post('/api/admin/kopra/add', requireAdmin, async (req, res) => {
+  try {
+    const { userId, amount } = req.body;
+    if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
+    if (!validateNumber(amount, 1)) return res.status(400).json({ success: false, error: 'Invalid amount' });
+    try {
+      const { error } = await supabase.rpc('increment_kopra', { user_id: userId, amount });
+      if (error) throw error;
+    } catch {
+      const { data: u, error: fe } = await supabase.from('users').select('kopra_balance').eq('id', userId).single();
+      if (fe || !u) return res.status(404).json({ success: false, error: 'User not found' });
+      const nb = (u.kopra_balance || 0) + amount;
+      const { error } = await supabase.from('users').update({ kopra_balance: nb }).eq('id', userId);
+      if (error) throw error;
+    }
+    res.json({ success: true });
+  } catch (e) { logError('/api/admin/kopra/add', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/kopra/deduct', requireAdmin, async (req, res) => {
+  try {
+    const { userId, amount } = req.body;
+    if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
+    if (!validateNumber(amount, 1)) return res.status(400).json({ success: false, error: 'Invalid amount' });
+    const { data: u, error: fe } = await supabase.from('users').select('kopra_balance').eq('id', userId).single();
+    if (fe || !u) return res.status(404).json({ success: false, error: 'User not found' });
+    if ((u.kopra_balance || 0) < amount) return res.status(400).json({ success: false, error: 'Insufficient KOPR balance' });
+    const nb = (u.kopra_balance || 0) - amount;
+    const { error } = await supabase.from('users').update({ kopra_balance: nb }).eq('id', userId);
+    if (error) throw error;
+    res.json({ success: true });
+  } catch (e) { logError('/api/admin/kopra/deduct', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
 app.post('/api/admin/tasks/create', requireAdmin, async (req, res) => {
   try {
-    const { name, url, total, verification, reward, reward_kopra } = req.body;
+    const { category, name, url, total, verification, reward, reward_kopra } = req.body;
     if (!name || !url) return res.status(400).json({ success: false, error: 'Missing name or url' });
     if (name.length < 5 || name.length > 20) return res.status(400).json({ success: false, error: 'Name must be 5-20 characters' });
     if (!url.startsWith('https://')) return res.status(400).json({ success: false, error: 'URL must start with https://' });
     if (!total || total < 100 || total > 5000) return res.status(400).json({ success: false, error: 'Total must be 100-5000' });
+    const validCategories = ['partner', 'community', 'verify'];
+    const cat = validCategories.includes(category) ? category : 'community';
 
     const taskId = 'task_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
     const taskData = {
       id: taskId,
       name,
       url,
-      category: 'community',
+      category: cat,
       reward: typeof reward === 'number' && reward >= 0 ? reward : 0.001,
       reward_kopra: typeof reward_kopra === 'number' && reward_kopra >= 0 ? reward_kopra : 100,
       total: total,
@@ -372,69 +472,6 @@ app.post('/api/admin/topusers/list', requireAdmin, async (req, res) => {
   } catch (e) { logError('/api/admin/topusers/list', e); res.status(500).json({ success: false, error: e.message }); }
 });
 
-function getOxaPay() {
-  const apiKey = process.env.OXAPAY_API_KEY;
-  if (!apiKey) throw new Error('OXAPAY_API_KEY missing');
-  return new OxaPay({ apiKey, sandbox: process.env.NODE_ENV !== 'production' });
-}
-
-function sendTelegramMessage(chatId, text) {
-  if (!process.env.BOT_TOKEN) return Promise.resolve();
-  return fetch(`https://api.telegram.org/bot${process.env.BOT_TOKEN}/sendMessage`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML' })
-  }).catch(() => {});
-}
-
-async function processWithdrawalPayout(w) {
-  const userId = w.user_id;
-  try {
-    if (w.status === 'completed') return { ok: true, skipped: true, reason: 'already completed' };
-    if (!w.wallet || !w.wallet.startsWith('UQ') || w.wallet.length < 20) {
-      await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
-      return { ok: false, reason: 'invalid wallet' };
-    }
-    const amount = parseFloat(w.gram_amount);
-    if (!amount || amount <= 0) {
-      await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
-      return { ok: false, reason: 'invalid amount' };
-    }
-    const oxa = getOxaPay();
-    const payout = await oxa.createPayout({
-      toAddress: w.wallet,
-      amount,
-      currency: 'GRAM',
-      network: 'TON',
-      description: `KOP payout #${w.id} for user ${userId}`
-    });
-    if (!payout.success) {
-      await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
-      return { ok: false, reason: payout.message || 'payout failed' };
-    }
-    const trackId = payout.trackId || 'N/A';
-    const txHash = payout.txHash || null;
-    const newStatus = payout.status || 'processing';
-    await supabase.from('withdrawals').update({
-      status: newStatus === 'processing' ? 'processing' : 'completed',
-      tx_id: trackId,
-      tx_hash: txHash
-    }).eq('id', w.id);
-    sendTelegramMessage(userId,
-      `✅ <b>Withdrawal processed</b>\n\n` +
-      `Amount: <b>${amount.toFixed(5)} GRAM</b>\n` +
-      `Wallet: <code>${w.wallet}</code>\n` +
-      `TxID: <code>${trackId}</code>\n` +
-      (txHash ? `Hash: <code>${txHash}</code>\n` : '') +
-      `Status: <b>${newStatus === 'processing' ? 'Processing' : 'Completed'}</b>`
-    );
-    return { ok: true, trackId, txHash, status: newStatus };
-  } catch (e) {
-    await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
-    return { ok: false, reason: e.message };
-  }
-}
-
 app.post('/api/admin/withdrawals/list', requireAdmin, async (req, res) => {
   try {
     const { status, userId } = req.body;
@@ -475,7 +512,8 @@ app.post('/api/admin/withdrawals/reject', requireAdmin, async (req, res) => {
     await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', withdrawalId);
     sendTelegramMessage(w.user_id,
       `❌ <b>Withdrawal rejected</b>\n\n` +
-      `Amount: <b>${parseFloat(w.amount || 0).toFixed(5)} GRAM</b> has been refunded to your balance.`
+      `Amount: <b>${parseFloat(w.amount || 0).toFixed(5)} GRAM</b> has been refunded to your balance.`,
+      { parse_mode: 'HTML' }
     );
     res.json({ success: true });
   } catch (e) { logError('/api/admin/withdrawals/reject', e); res.status(500).json({ success: false, error: e.message }); }
@@ -500,6 +538,103 @@ app.post('/api/admin/withdrawals/pay-all', requireAdmin, async (req, res) => {
     }
     res.json({ success: true, processed: list.length, success_count, failed_count, results });
   } catch (e) { logError('/api/admin/withdrawals/pay-all', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+// ---------- BROADCAST ----------
+async function getBroadcastRecipients(target) {
+  let q = supabase.from('users').select('id, state, verified');
+  if (target === 'verified') q = q.eq('verified', true);
+  else if (target === 'unverified') q = q.eq('verified', false);
+  else if (target === 'banned') q = q.eq('state', 'ban');
+  else if (target === 'active') q = q.eq('state', 'active');
+  const { data, error } = await q.limit(100000);
+  if (error) throw error;
+  return data || [];
+}
+
+app.post('/api/admin/broadcast/count', requireAdmin, async (req, res) => {
+  try {
+    const { target } = req.body;
+    const recipients = await getBroadcastRecipients(target || 'all');
+    res.json({ success: true, count: recipients.length });
+  } catch (e) { logError('/api/admin/broadcast/count', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/broadcast/send', requireAdmin, async (req, res) => {
+  try {
+    const { target, text, parse_mode, button_text, button_url } = req.body;
+    if (!text || typeof text !== 'string' || !text.trim()) {
+      return res.status(400).json({ success: false, error: 'Message text required' });
+    }
+    if (!process.env.BOT_TOKEN) {
+      return res.status(500).json({ success: false, error: 'BOT_TOKEN not configured' });
+    }
+    const recipients = await getBroadcastRecipients(target || 'all');
+    if (!recipients.length) {
+      return res.json({ success: true, sent: 0, failed: 0, total: 0 });
+    }
+
+    const reply_markup = button_text && button_url ? {
+      inline_keyboard: [[{ text: button_text, url: button_url }]]
+    } : null;
+
+    let sent = 0, failed = 0;
+    const failures = [];
+
+    for (const u of recipients) {
+      try {
+        const payload = { chat_id: u.id, text };
+        if (parse_mode) payload.parse_mode = parse_mode;
+        if (reply_markup) payload.reply_markup = reply_markup;
+
+        const tgRes = await fetch(`https://api.telegram.org/bot${process.env.BOT_TOKEN}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        const tgData = await tgRes.json();
+        if (tgData.ok) sent++;
+        else { failed++; failures.push({ userId: u.id, error: tgData.description }); }
+      } catch (err) {
+        failed++;
+        failures.push({ userId: u.id, error: err.message });
+      }
+      // ~25 msg/sec Telegram-safe
+      await new Promise(r => setTimeout(r, 40));
+    }
+
+    // Log broadcast
+    try {
+      await supabase.from('broadcasts').insert([{
+        target: target || 'all',
+        text,
+        parse_mode: parse_mode || null,
+        button_text: button_text || null,
+        button_url: button_url || null,
+        sent_count: sent,
+        failed_count: failed,
+        total: recipients.length,
+        created_at: Date.now()
+      }]);
+    } catch (logErr) {
+      console.warn('[broadcast] log insert failed:', logErr.message);
+    }
+
+    res.json({ success: true, sent, failed, total: recipients.length, failures: failures.slice(0, 20) });
+  } catch (e) { logError('/api/admin/broadcast/send', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/broadcast/history', requireAdmin, async (req, res) => {
+  try {
+    const { data, error } = await supabase.from('broadcasts')
+      .select('*')
+      .order('created_at', { ascending: false })
+      .limit(30);
+    if (error) {
+      return res.json({ success: true, data: [] });
+    }
+    res.json({ success: true, data: data || [] });
+  } catch (e) { logError('/api/admin/broadcast/history', e); res.json({ success: true, data: [] }); }
 });
 
 app.get('/api/health', (req, res) => res.json({ status: 'ok', timestamp: Date.now() }));
