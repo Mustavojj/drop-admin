@@ -1,7 +1,7 @@
 {
-  "name": "pirates-drop-admin",
+  "name": "kop-admin",
   "version": "1.0.0",
-  "description": "PIRATES DROP - Admin Panel",
+  "description": "KOP — Admin Panel",
   "main": "server-admin.js",
   "type": "module",
   "scripts": {
@@ -11,13 +11,10 @@
   "dependencies": {
     "@supabase/supabase-js": "^2.49.0",
     "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
     "express": "^4.18.2",
     "express-rate-limit": "^7.1.5"
   },
-  "devDependencies": {
-    "nodemon": "^3.1.0"
-  },
-  "engines": {
-    "node": ">=18.0.0"
-  }
+  "devDependencies": { "nodemon": "^3.1.0" },
+  "engines": { "node": ">=18.0.0" }
 }
