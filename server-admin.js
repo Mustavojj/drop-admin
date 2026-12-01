@@ -1,9 +1,12 @@
 import express from 'express';
 import cors from 'cors';
 import path from 'path';
+import crypto from 'crypto';
 import rateLimit from 'express-rate-limit';
 import { fileURLToPath } from 'url';
 import { createClient } from '@supabase/supabase-js';
+import dotenv from 'dotenv';
+dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -12,9 +15,9 @@ const app = express();
 app.set('trust proxy', 1);
 
 const limiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 300,
-    message: { error: 'Too many requests, please try again later.' }
+  windowMs: 15 * 60 * 1000,
+  max: 300,
+  message: { error: 'Too many requests, please try again later.' }
 });
 
 app.use(cors({ origin: true, credentials: true }));
@@ -23,397 +26,488 @@ app.use(express.static(path.join(__dirname, '.')));
 app.use('/api/', limiter);
 
 const supabase = createClient(
-    process.env.SUPABASE_URL,
-    process.env.SUPABASE_KEY
+  process.env.SUPABASE_URL,
+  process.env.SUPABASE_KEY
 );
 
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '12345';
-const BOT_TOKEN = process.env.BOT_TOKEN;
+const SESSION_TTL_MS = 15 * 60 * 1000;
+
+const sessions = new Map();
+
+function createSession(ip) {
+  const token = crypto.randomBytes(32).toString('hex');
+  const expiresAt = Date.now() + SESSION_TTL_MS;
+  sessions.set(token, { ip, expiresAt, createdAt: Date.now() });
+  return { token, expiresAt };
+}
+function validateSession(token) {
+  if (!token) return false;
+  const s = sessions.get(token);
+  if (!s) return false;
+  if (s.expiresAt < Date.now()) { sessions.delete(token); return false; }
+  return true;
+}
+function requireAdmin(req, res, next) {
+  const auth = req.headers.authorization || '';
+  const token = auth.startsWith('Bearer ') ? auth.slice(7) : null;
+  if (!validateSession(token)) {
+    return res.status(401).json({ success: false, error: 'Session expired or invalid' });
+  }
+  req._adminToken = token;
+  next();
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of sessions) if (v.expiresAt < now) sessions.delete(k);
+}, 60 * 1000);
 
 function logError(endpoint, error, extra = {}) {
-    console.error(`[${endpoint}] FAILED:`, error?.message || error, JSON.stringify(extra));
+  console.error(`[${endpoint}] FAILED:`, error?.message || error, JSON.stringify(extra));
+}
+function validateUserId(userId) { return userId && typeof userId === 'number' && userId > 0; }
+function validateNumber(v, min = 0, max = Infinity) { return typeof v === 'number' && v >= min && v <= max; }
+
+class OxaPay {
+  constructor({ apiKey, sandbox }) {
+    this.apiKey = apiKey;
+    this.baseUrl = sandbox ? 'https://api-sandbox.oxapay.com/merchants' : 'https://api.oxapay.com/merchants';
+  }
+  async request(endpoint, payload) {
+    const url = `${this.baseUrl}${endpoint}`;
+    const headers = {
+      'payout_api_key': this.apiKey,
+      'Content-Type': 'application/json'
+    };
+    const response = await fetch(url, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload)
+    });
+    const text = await response.text();
+    let result;
+    try { result = JSON.parse(text); } catch { throw new Error('Invalid response from OxaPay'); }
+    if (!response.ok || result.status !== 200) {
+      throw new Error(result.message || result.error || `HTTP ${response.status}`);
+    }
+    return result;
+  }
+  async createPayout(data) {
+    const payload = {
+      address: data.toAddress,
+      amount: data.amount,
+      currency: data.currency || 'GRAM',
+      network: data.network || 'TON',
+      description: data.description || 'Withdrawal'
+    };
+    const result = await this.request('/payout', payload);
+    const trackId = result?.data?.track_id || result?.track_id;
+    const status = result?.data?.status || result?.status || 'processing';
+    const txHash = result?.data?.tx_hash || result?.tx_hash || null;
+    return { ...result, trackId: trackId || 'N/A', status, txHash, success: true };
+  }
 }
 
-function validateUserId(userId) {
-    return userId && typeof userId === 'number' && userId > 0;
+app.post('/api/admin/auth', async (req, res) => {
+  try {
+    const { password } = req.body || {};
+    const ip = req.ip || req.headers['x-forwarded-for'] || req.connection.remoteAddress;
+    if (!password || typeof password !== 'string') {
+      return res.status(400).json({ success: false, error: 'Password required' });
+    }
+    const a = Buffer.from(String(password));
+    const b = Buffer.from(String(ADMIN_PASSWORD));
+    const ok = a.length === b.length && crypto.timingSafeEqual(a, b);
+    if (!ok) {
+      console.warn('[admin/auth] Failed attempt from IP', ip);
+      return res.status(401).json({ success: false, error: 'Invalid password' });
+    }
+    const { token, expiresAt } = createSession(ip);
+    console.log('[admin/auth] Login OK from IP', ip);
+    res.json({ success: true, token, expiresAt });
+  } catch (e) {
+    logError('/api/admin/auth', e);
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
+app.post('/api/admin/logout', requireAdmin, (req, res) => {
+  sessions.delete(req._adminToken);
+  res.json({ success: true });
+});
+
+app.post('/api/admin/stats', requireAdmin, async (req, res) => {
+  try {
+    const { count: totalUsers } = await supabase.from('users').select('id', { count: 'exact', head: true });
+    const { count: verifiedUsers } = await supabase.from('users').select('id', { count: 'exact', head: true }).eq('verified', true);
+    const { count: totalTasks } = await supabase.from('tasks').select('id', { count: 'exact', head: true });
+    const { count: totalWithdrawals } = await supabase.from('withdrawals').select('id', { count: 'exact', head: true });
+    res.json({ success: true, data: {
+      totalUsers: totalUsers || 0,
+      verifiedUsers: verifiedUsers || 0,
+      totalTasks: totalTasks || 0,
+      totalWithdrawals: totalWithdrawals || 0
+    }});
+  } catch (e) { logError('/api/admin/stats', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/users/search', requireAdmin, async (req, res) => {
+  try {
+    const { query } = req.body || {};
+    if (!query || typeof query !== 'string' || !query.trim()) {
+      return res.status(400).json({ success: false, error: 'Query required' });
+    }
+    const q = query.trim();
+    const cols = 'id, first_name, username, photo_url, gram_balance, kopra_balance, verified, total_referrals, verified_referrals, total_tasks_completed, referral_gram_earnings, state';
+    let users = [];
+    if (/^\d+$/.test(q)) {
+      const { data, error } = await supabase.from('users').select(cols).eq('id', parseInt(q)).limit(20);
+      if (error) throw error; users = data || [];
+    } else {
+      const term = q.replace('@', '');
+      const { data, error } = await supabase.from('users').select(cols)
+        .or(`first_name.ilike.%${term}%,username.ilike.%${term}%`).limit(20);
+      if (error) throw error; users = data || [];
+    }
+    users = users.map(u => ({
+      ...u,
+      gram_balance: parseFloat((u.gram_balance || 0).toFixed(5)),
+      kopra_balance: u.kopra_balance || 0,
+      referral_gram_earnings: parseFloat((u.referral_gram_earnings || 0).toFixed(5)),
+      total_tasks_completed: u.total_tasks_completed || 0,
+      total_referrals: u.total_referrals || 0,
+      verified_referrals: u.verified_referrals || 0
+    }));
+    res.json({ success: true, data: users });
+  } catch (e) { logError('/api/admin/users/search', e, { query: req.body?.query }); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/users/ban', requireAdmin, async (req, res) => {
+  try {
+    const { userId } = req.body;
+    if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
+    const { error } = await supabase.from('users').update({ state: 'ban' }).eq('id', userId);
+    if (error) throw error;
+    res.json({ success: true });
+  } catch (e) { logError('/api/admin/users/ban', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/users/unban', requireAdmin, async (req, res) => {
+  try {
+    const { userId } = req.body;
+    if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
+    const { error } = await supabase.from('users').update({ state: 'active' }).eq('id', userId);
+    if (error) throw error;
+    res.json({ success: true });
+  } catch (e) { logError('/api/admin/users/unban', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/users/delete', requireAdmin, async (req, res) => {
+  try {
+    const { userId } = req.body;
+    if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
+    await supabase.from('user_completed_tasks').delete().eq('user_id', userId);
+    await supabase.from('used_promo_codes').delete().eq('user_id', userId);
+    await supabase.from('withdrawals').delete().eq('user_id', userId);
+    await supabase.from('confirmed_memos').delete().eq('user_id', userId);
+    await supabase.from('used_memos').delete().eq('user_id', userId);
+    await supabase.from('tasks').delete().eq('owner', userId);
+    await supabase.from('promo_codes').delete().eq('owner', userId);
+    const { error } = await supabase.from('users').delete().eq('id', userId);
+    if (error) throw error;
+    res.json({ success: true });
+  } catch (e) { logError('/api/admin/users/delete', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/balance/add', requireAdmin, async (req, res) => {
+  try {
+    const { userId, amount } = req.body;
+    if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
+    if (!validateNumber(amount, 0.00001)) return res.status(400).json({ success: false, error: 'Invalid amount' });
+    try {
+      const { error } = await supabase.rpc('increment_gram', { user_id: userId, amount });
+      if (error) throw error;
+    } catch {
+      const { data: u, error: fe } = await supabase.from('users').select('gram_balance').eq('id', userId).single();
+      if (fe || !u) return res.status(404).json({ success: false, error: 'User not found' });
+      const nb = parseFloat(((u.gram_balance || 0) + amount).toFixed(5));
+      const { error } = await supabase.from('users').update({ gram_balance: nb }).eq('id', userId);
+      if (error) throw error;
+    }
+    res.json({ success: true });
+  } catch (e) { logError('/api/admin/balance/add', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/balance/deduct', requireAdmin, async (req, res) => {
+  try {
+    const { userId, amount } = req.body;
+    if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
+    if (!validateNumber(amount, 0.00001)) return res.status(400).json({ success: false, error: 'Invalid amount' });
+    const { data: u, error: fe } = await supabase.from('users').select('gram_balance').eq('id', userId).single();
+    if (fe || !u) return res.status(404).json({ success: false, error: 'User not found' });
+    if ((u.gram_balance || 0) < amount) return res.status(400).json({ success: false, error: 'Insufficient balance' });
+    const nb = parseFloat(((u.gram_balance || 0) - amount).toFixed(5));
+    const { error } = await supabase.from('users').update({ gram_balance: nb }).eq('id', userId);
+    if (error) throw error;
+    res.json({ success: true });
+  } catch (e) { logError('/api/admin/balance/deduct', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/tasks/create', requireAdmin, async (req, res) => {
+  try {
+    const { name, url, total, verification, reward, reward_kopra } = req.body;
+    if (!name || !url) return res.status(400).json({ success: false, error: 'Missing name or url' });
+    if (name.length < 5 || name.length > 20) return res.status(400).json({ success: false, error: 'Name must be 5-20 characters' });
+    if (!url.startsWith('https://')) return res.status(400).json({ success: false, error: 'URL must start with https://' });
+    if (!total || total < 100 || total > 5000) return res.status(400).json({ success: false, error: 'Total must be 100-5000' });
+
+    const taskId = 'task_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+    const taskData = {
+      id: taskId,
+      name,
+      url,
+      category: 'community',
+      reward: typeof reward === 'number' && reward >= 0 ? reward : 0.001,
+      reward_kopra: typeof reward_kopra === 'number' && reward_kopra >= 0 ? reward_kopra : 100,
+      total: total,
+      total_completed: 0,
+      status: 'active',
+      owner: 1891231976,
+      created_at: Date.now(),
+      verification: verification === true,
+      notified: false
+    };
+    const { data, error } = await supabase.from('tasks').insert([taskData]).select();
+    if (error) throw error;
+    res.json({ success: true, data: data[0] });
+  } catch (e) { logError('/api/admin/tasks/create', e, { body: req.body }); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/tasks/list', requireAdmin, async (req, res) => {
+  try {
+    const { taskId, status, category } = req.body;
+    let q = supabase.from('tasks').select('*');
+    if (category) q = q.eq('category', category);
+    if (taskId) q = q.eq('id', taskId);
+    if (status) q = q.eq('status', status);
+    const { data, error } = await q.order('created_at', { ascending: false }).limit(200);
+    if (error) throw error;
+    res.json({ success: true, data: data || [] });
+  } catch (e) { logError('/api/admin/tasks/list', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/tasks/delete', requireAdmin, async (req, res) => {
+  try {
+    const { taskId } = req.body;
+    if (!taskId) return res.status(400).json({ success: false, error: 'Task ID required' });
+    await supabase.from('tasks').delete().eq('id', taskId);
+    await supabase.from('user_completed_tasks').delete().eq('task_id', taskId);
+    res.json({ success: true });
+  } catch (e) { logError('/api/admin/tasks/delete', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/promo/create', requireAdmin, async (req, res) => {
+  try {
+    const { code, reward, maxUses } = req.body;
+    if (!code || !reward) return res.status(400).json({ success: false, error: 'Missing code or reward' });
+    if (code.length !== 8) return res.status(400).json({ success: false, error: 'Code must be exactly 8 characters' });
+    const promoData = {
+      code: String(code).toUpperCase(),
+      reward: String(reward),
+      reward_amount: parseFloat(reward) || 0,
+      reward_type: 'gram',
+      max_uses: maxUses || 1000,
+      total_uses: 0,
+      required_channel: null,
+      notify_channel: false,
+      owner: 1891231976,
+      status: 'active',
+      notified: false,
+      created_at: Date.now()
+    };
+    const { data, error } = await supabase.from('promo_codes').insert([promoData]).select();
+    if (error) throw error;
+    res.json({ success: true, data: data[0] });
+  } catch (e) { logError('/api/admin/promo/create', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/promo/list', requireAdmin, async (req, res) => {
+  try {
+    const { code, status } = req.body;
+    let q = supabase.from('promo_codes').select('*').order('created_at', { ascending: false }).limit(200);
+    if (code) q = q.ilike('code', `%${code}%`);
+    if (status) q = q.eq('status', status);
+    const { data, error } = await q;
+    if (error) throw error;
+    res.json({ success: true, data: data || [] });
+  } catch (e) { logError('/api/admin/promo/list', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/promo/delete', requireAdmin, async (req, res) => {
+  try {
+    const { code } = req.body;
+    if (!code) return res.status(400).json({ success: false, error: 'Code required' });
+    await supabase.from('promo_codes').update({ status: 'deleted' }).eq('code', code);
+    res.json({ success: true });
+  } catch (e) { logError('/api/admin/promo/delete', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/topusers/list', requireAdmin, async (req, res) => {
+  try {
+    const { type, limit } = req.body;
+    const lim = Math.min(parseInt(limit) || 20, 100);
+    const valid = { gram_balance: 'gram_balance', kopra_balance: 'kopra_balance', total_referrals: 'total_referrals', verified_referrals: 'verified_referrals' };
+    const col = valid[type] || 'gram_balance';
+    const { data, error } = await supabase.from('users').select('id, first_name, photo_url, ' + col).order(col, { ascending: false }).limit(lim);
+    if (error) throw error;
+    const out = (data || []).map(u => ({
+      user_id: u.id,
+      first_name: u.first_name || 'User',
+      photo_url: u.photo_url || 'https://i.ibb.co/W4FRWY3z/c53854a65b5a.jpg',
+      value: type === 'gram_balance' ? parseFloat((u.gram_balance || 0).toFixed(5))
+        : type === 'kopra_balance' ? (u.kopra_balance || 0)
+        : (u[col] || 0)
+    }));
+    res.json({ success: true, data: out });
+  } catch (e) { logError('/api/admin/topusers/list', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+function getOxaPay() {
+  const apiKey = process.env.OXAPAY_API_KEY;
+  if (!apiKey) throw new Error('OXAPAY_API_KEY missing');
+  return new OxaPay({ apiKey, sandbox: process.env.NODE_ENV !== 'production' });
 }
 
-function validateNumber(value, min = 0, max = Infinity) {
-    return typeof value === 'number' && value >= min && value <= max;
+function sendTelegramMessage(chatId, text) {
+  if (!process.env.BOT_TOKEN) return Promise.resolve();
+  return fetch(`https://api.telegram.org/bot${process.env.BOT_TOKEN}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML' })
+  }).catch(() => {});
 }
 
-app.post('/api/admin/stats', async (req, res) => {
-    try {
-        const { count: totalUsers } = await supabase.from('users').select('id', { count: 'exact', head: true });
-        const { count: verifiedUsers } = await supabase.from('users').select('id', { count: 'exact', head: true }).eq('verified', true);
-        const { count: totalTasks } = await supabase.from('tasks').select('id', { count: 'exact', head: true });
-        const { count: totalWithdrawals } = await supabase.from('withdrawals').select('id', { count: 'exact', head: true });
-
-        res.json({
-            success: true,
-            data: {
-                totalUsers: totalUsers || 0,
-                verifiedUsers: verifiedUsers || 0,
-                totalTasks: totalTasks || 0,
-                totalWithdrawals: totalWithdrawals || 0
-            }
-        });
-    } catch (error) {
-        logError('/api/admin/stats', error);
-        res.status(500).json({ success: false, error: error.message });
+async function processWithdrawalPayout(w) {
+  const userId = w.user_id;
+  try {
+    if (w.status === 'completed') return { ok: true, skipped: true, reason: 'already completed' };
+    if (!w.wallet || !w.wallet.startsWith('UQ') || w.wallet.length < 20) {
+      await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
+      return { ok: false, reason: 'invalid wallet' };
     }
-});
-
-app.post('/api/admin/users/search', async (req, res) => {
-    try {
-        const { query } = req.body;
-        if (!query || typeof query !== 'string') {
-            return res.status(400).json({ success: false, error: 'Query required' });
-        }
-
-        const trimmed = query.trim();
-        if (!trimmed) {
-            return res.status(400).json({ success: false, error: 'Query required' });
-        }
-
-        let users = [];
-
-        if (/^\d+$/.test(trimmed)) {
-            const { data, error } = await supabase
-                .from('users')
-                .select('id, first_name, username, photo_url, gram_balance, verified, total_referrals, verified_referrals, total_tasks_completed, referral_gram_earnings, state')
-                .eq('id', parseInt(trimmed))
-                .limit(20);
-            if (error) throw error;
-            users = data || [];
-        } else {
-            const searchTerm = trimmed.replace('@', '');
-            const { data, error } = await supabase
-                .from('users')
-                .select('id, first_name, username, photo_url, gram_balance, verified, total_referrals, verified_referrals, total_tasks_completed, referral_gram_earnings, state')
-                .or(`first_name.ilike.%${searchTerm}%,username.ilike.%${searchTerm}%`)
-                .limit(20);
-            if (error) throw error;
-            users = data || [];
-        }
-
-        users = users.map(u => ({
-            ...u,
-            gram_balance: parseFloat((u.gram_balance || 0).toFixed(5)),
-            referral_gram_earnings: parseFloat((u.referral_gram_earnings || 0).toFixed(5)),
-            total_tasks_completed: u.total_tasks_completed || 0,
-            total_referrals: u.total_referrals || 0,
-            verified_referrals: u.verified_referrals || 0
-        }));
-
-        res.json({ success: true, data: users });
-    } catch (error) {
-        logError('/api/admin/users/search', error, { query: req.body?.query });
-        res.status(500).json({ success: false, error: error.message });
+    const amount = parseFloat(w.gram_amount);
+    if (!amount || amount <= 0) {
+      await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
+      return { ok: false, reason: 'invalid amount' };
     }
-});
-
-app.post('/api/admin/users/ban', async (req, res) => {
-    try {
-        const { userId } = req.body;
-        if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
-        const { error } = await supabase.from('users').update({ state: 'ban' }).eq('id', userId);
-        if (error) throw error;
-        res.json({ success: true });
-    } catch (error) {
-        logError('/api/admin/users/ban', error, { userId: req.body?.userId });
-        res.status(500).json({ success: false, error: error.message });
+    const oxa = getOxaPay();
+    const payout = await oxa.createPayout({
+      toAddress: w.wallet,
+      amount,
+      currency: 'GRAM',
+      network: 'TON',
+      description: `KOP payout #${w.id} for user ${userId}`
+    });
+    if (!payout.success) {
+      await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
+      return { ok: false, reason: payout.message || 'payout failed' };
     }
+    const trackId = payout.trackId || 'N/A';
+    const txHash = payout.txHash || null;
+    const newStatus = payout.status || 'processing';
+    await supabase.from('withdrawals').update({
+      status: newStatus === 'processing' ? 'processing' : 'completed',
+      tx_id: trackId,
+      tx_hash: txHash
+    }).eq('id', w.id);
+    sendTelegramMessage(userId,
+      `✅ <b>Withdrawal processed</b>\n\n` +
+      `Amount: <b>${amount.toFixed(5)} GRAM</b>\n` +
+      `Wallet: <code>${w.wallet}</code>\n` +
+      `TxID: <code>${trackId}</code>\n` +
+      (txHash ? `Hash: <code>${txHash}</code>\n` : '') +
+      `Status: <b>${newStatus === 'processing' ? 'Processing' : 'Completed'}</b>`
+    );
+    return { ok: true, trackId, txHash, status: newStatus };
+  } catch (e) {
+    await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
+    return { ok: false, reason: e.message };
+  }
+}
+
+app.post('/api/admin/withdrawals/list', requireAdmin, async (req, res) => {
+  try {
+    const { status, userId } = req.body;
+    let q = supabase.from('withdrawals').select('*').order('timestamp', { ascending: false }).limit(200);
+    if (status) q = q.eq('status', status);
+    if (userId && validateUserId(userId)) q = q.eq('user_id', userId);
+    const { data, error } = await q;
+    if (error) throw error;
+    res.json({ success: true, data: data || [] });
+  } catch (e) { logError('/api/admin/withdrawals/list', e); res.status(500).json({ success: false, error: e.message }); }
 });
 
-app.post('/api/admin/users/unban', async (req, res) => {
-    try {
-        const { userId } = req.body;
-        if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
-        const { error } = await supabase.from('users').update({ state: 'active' }).eq('id', userId);
-        if (error) throw error;
-        res.json({ success: true });
-    } catch (error) {
-        logError('/api/admin/users/unban', error, { userId: req.body?.userId });
-        res.status(500).json({ success: false, error: error.message });
+app.post('/api/admin/withdrawals/pay', requireAdmin, async (req, res) => {
+  try {
+    const { withdrawalId } = req.body;
+    if (!withdrawalId) return res.status(400).json({ success: false, error: 'Withdrawal ID required' });
+    const { data: w, error } = await supabase.from('withdrawals').select('*').eq('id', withdrawalId).single();
+    if (error || !w) return res.status(404).json({ success: false, error: 'Withdrawal not found' });
+    if (w.status === 'completed') return res.status(400).json({ success: false, error: 'Already completed' });
+    const result = await processWithdrawalPayout(w);
+    if (result.ok) res.json({ success: true, trackId: result.trackId, status: result.status });
+    else res.status(400).json({ success: false, error: result.reason });
+  } catch (e) { logError('/api/admin/withdrawals/pay', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/withdrawals/reject', requireAdmin, async (req, res) => {
+  try {
+    const { withdrawalId } = req.body;
+    if (!withdrawalId) return res.status(400).json({ success: false, error: 'Withdrawal ID required' });
+    const { data: w, error } = await supabase.from('withdrawals').select('*').eq('id', withdrawalId).single();
+    if (error || !w) return res.status(404).json({ success: false, error: 'Withdrawal not found' });
+    if (w.status === 'completed') return res.status(400).json({ success: false, error: 'Cannot reject a completed withdrawal' });
+    const { data: u } = await supabase.from('users').select('gram_balance').eq('id', w.user_id).single();
+    if (u) {
+      const nb = parseFloat(((u.gram_balance || 0) + (w.amount || 0)).toFixed(5));
+      await supabase.from('users').update({ gram_balance: nb }).eq('id', w.user_id);
     }
+    await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', withdrawalId);
+    sendTelegramMessage(w.user_id,
+      `❌ <b>Withdrawal rejected</b>\n\n` +
+      `Amount: <b>${parseFloat(w.amount || 0).toFixed(5)} GRAM</b> has been refunded to your balance.`
+    );
+    res.json({ success: true });
+  } catch (e) { logError('/api/admin/withdrawals/reject', e); res.status(500).json({ success: false, error: e.message }); }
 });
 
-app.post('/api/admin/users/delete', async (req, res) => {
-    try {
-        const { userId } = req.body;
-        if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
-
-        await supabase.from('user_completed_tasks').delete().eq('user_id', userId);
-        await supabase.from('used_promo_codes').delete().eq('user_id', userId);
-        await supabase.from('withdrawals').delete().eq('user_id', userId);
-        await supabase.from('confirmed_memos').delete().eq('user_id', userId);
-        await supabase.from('tasks').delete().eq('owner', userId);
-        await supabase.from('promo_codes').delete().eq('owner', userId);
-        const { error } = await supabase.from('users').delete().eq('id', userId);
-        if (error) throw error;
-
-        res.json({ success: true });
-    } catch (error) {
-        logError('/api/admin/users/delete', error, { userId: req.body?.userId });
-        res.status(500).json({ success: false, error: error.message });
+app.post('/api/admin/withdrawals/pay-all', requireAdmin, async (req, res) => {
+  try {
+    const { status } = req.body;
+    const target = ['pending', 'failed'].includes(status) ? status : 'pending';
+    const { data: list, error } = await supabase.from('withdrawals').select('*').eq('status', target).limit(200);
+    if (error) throw error;
+    if (!list || !list.length) {
+      return res.json({ success: true, processed: 0, success_count: 0, failed_count: 0, results: [] });
     }
-});
-
-app.post('/api/admin/balance/add', async (req, res) => {
-    try {
-        const { userId, amount } = req.body;
-        if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
-        if (!validateNumber(amount, 0.00001)) return res.status(400).json({ success: false, error: 'Invalid amount' });
-
-        const { data: userData, error: fetchError } = await supabase.from('users').select('gram_balance').eq('id', userId).single();
-        if (fetchError || !userData) return res.status(404).json({ success: false, error: 'User not found' });
-
-        const currentBalance = userData.gram_balance || 0;
-        const newBalance = parseFloat((currentBalance + amount).toFixed(5));
-
-        const { error } = await supabase.from('users').update({ gram_balance: newBalance }).eq('id', userId);
-        if (error) throw error;
-        res.json({ success: true, newBalance });
-    } catch (error) {
-        logError('/api/admin/balance/add', error, { userId: req.body?.userId });
-        res.status(500).json({ success: false, error: error.message });
+    const results = [];
+    let success_count = 0, failed_count = 0;
+    for (const w of list) {
+      const r = await processWithdrawalPayout(w);
+      if (r.ok) success_count++; else failed_count++;
+      results.push({ id: w.id, ...r });
+      await new Promise(r => setTimeout(r, 500));
     }
+    res.json({ success: true, processed: list.length, success_count, failed_count, results });
+  } catch (e) { logError('/api/admin/withdrawals/pay-all', e); res.status(500).json({ success: false, error: e.message }); }
 });
 
-app.post('/api/admin/balance/deduct', async (req, res) => {
-    try {
-        const { userId, amount } = req.body;
-        if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
-        if (!validateNumber(amount, 0.00001)) return res.status(400).json({ success: false, error: 'Invalid amount' });
-
-        const { data: userData, error: fetchError } = await supabase.from('users').select('gram_balance').eq('id', userId).single();
-        if (fetchError || !userData) return res.status(404).json({ success: false, error: 'User not found' });
-
-        const currentBalance = userData.gram_balance || 0;
-        if (currentBalance < amount) return res.status(400).json({ success: false, error: 'Insufficient balance' });
-
-        const newBalance = parseFloat((currentBalance - amount).toFixed(5));
-
-        const { error } = await supabase.from('users').update({ gram_balance: newBalance }).eq('id', userId);
-        if (error) throw error;
-        res.json({ success: true, newBalance });
-    } catch (error) {
-        logError('/api/admin/balance/deduct', error, { userId: req.body?.userId });
-        res.status(500).json({ success: false, error: error.message });
-    }
-});
-
-app.post('/api/admin/tasks/create', async (req, res) => {
-    try {
-        const { name, url, total, verification } = req.body;
-
-        if (!name || !url) {
-            return res.status(400).json({ success: false, error: 'Missing name or url' });
-        }
-        if (name.length < 3 || name.length > 20) {
-            return res.status(400).json({ success: false, error: 'Name must be 3-20 characters' });
-        }
-        if (!url.startsWith('https://')) {
-            return res.status(400).json({ success: false, error: 'URL must start with https://' });
-        }
-        if (!total || total < 100 || total > 5000) {
-            return res.status(400).json({ success: false, error: 'Total must be 100-5000' });
-        }
-
-        const taskId = 'task_' + Date.now() + '_' + Math.random().toString(36).substr(2, 6);
-
-        const taskData = {
-            id: taskId,
-            name,
-            url,
-            category: 'community',
-            reward: 0.001,
-            total: total,
-            total_completed: 0,
-            status: 'active',
-            owner: 1891231976,
-            created_at: Date.now(),
-            verification: verification === true,
-            notified: false
-        };
-
-        const { data, error } = await supabase.from('tasks').insert([taskData]).select();
-        if (error) throw error;
-        res.json({ success: true, data: data[0] });
-    } catch (error) {
-        logError('/api/admin/tasks/create', error, { body: req.body });
-        res.status(500).json({ success: false, error: error.message });
-    }
-});
-
-app.post('/api/admin/tasks/list', async (req, res) => {
-    try {
-        const { taskId, status } = req.body;
-
-        let query = supabase.from('tasks').select('*').eq('category', 'community');
-
-        if (taskId) query = query.eq('id', taskId);
-        if (status) query = query.eq('status', status);
-
-        const { data, error } = await query.order('created_at', { ascending: false }).limit(200);
-        if (error) throw error;
-
-        res.json({ success: true, data: data || [] });
-    } catch (error) {
-        logError('/api/admin/tasks/list', error);
-        res.status(500).json({ success: false, error: error.message });
-    }
-});
-
-app.post('/api/admin/tasks/delete', async (req, res) => {
-    try {
-        const { taskId } = req.body;
-        if (!taskId) return res.status(400).json({ success: false, error: 'Task ID required' });
-
-        await supabase.from('tasks').delete().eq('id', taskId);
-        await supabase.from('user_completed_tasks').delete().eq('task_id', taskId);
-
-        res.json({ success: true });
-    } catch (error) {
-        logError('/api/admin/tasks/delete', error, { taskId: req.body?.taskId });
-        res.status(500).json({ success: false, error: error.message });
-    }
-});
-
-app.post('/api/admin/withdrawals/list', async (req, res) => {
-    try {
-        const { status, userId } = req.body;
-        let query = supabase.from('withdrawals').select('*').order('timestamp', { ascending: false }).limit(200);
-
-        if (status) query = query.eq('status', status);
-        if (userId && validateUserId(userId)) query = query.eq('user_id', userId);
-
-        const { data, error } = await query;
-        if (error) throw error;
-
-        res.json({ success: true, data: data || [] });
-    } catch (error) {
-        logError('/api/admin/withdrawals/list', error);
-        res.status(500).json({ success: false, error: error.message });
-    }
-});
-
-app.post('/api/admin/promo/create', async (req, res) => {
-    try {
-        const { code, reward, maxUses } = req.body;
-
-        if (!code || !reward) {
-            return res.status(400).json({ success: false, error: 'Missing code or reward' });
-        }
-        if (code.length !== 8) {
-            return res.status(400).json({ success: false, error: 'Code must be exactly 8 characters' });
-        }
-        if (!validateNumber(reward, 0.00001)) return res.status(400).json({ success: false, error: 'Invalid reward amount' });
-
-        const promoData = {
-            code: code.toUpperCase(),
-            reward_amount: parseFloat(parseFloat(reward).toFixed(5)),
-            reward_type: 'gram',
-            max_uses: maxUses || 1000,
-            total_uses: 0,
-            required_channel: null,
-            notify_channel: false,
-            owner: 1891231976,
-            status: 'active',
-            notified: false,
-            created_at: Date.now()
-        };
-
-        const { data, error } = await supabase.from('promo_codes').insert([promoData]).select();
-        if (error) throw error;
-
-        res.json({ success: true, data: data[0] });
-    } catch (error) {
-        logError('/api/admin/promo/create', error, { body: req.body });
-        res.status(500).json({ success: false, error: error.message });
-    }
-});
-
-app.post('/api/admin/promo/list', async (req, res) => {
-    try {
-        const { code, status } = req.body;
-
-        let query = supabase.from('promo_codes').select('*').order('created_at', { ascending: false }).limit(200);
-
-        if (code) query = query.ilike('code', `%${code}%`);
-        if (status) query = query.eq('status', status);
-
-        const { data, error } = await query;
-        if (error) throw error;
-
-        res.json({ success: true, data: data || [] });
-    } catch (error) {
-        logError('/api/admin/promo/list', error);
-        res.status(500).json({ success: false, error: error.message });
-    }
-});
-
-app.post('/api/admin/promo/delete', async (req, res) => {
-    try {
-        const { code } = req.body;
-        if (!code) return res.status(400).json({ success: false, error: 'Code required' });
-        await supabase.from('promo_codes').update({ status: 'deleted' }).eq('code', code);
-        res.json({ success: true });
-    } catch (error) {
-        logError('/api/admin/promo/delete', error, { code: req.body?.code });
-        res.status(500).json({ success: false, error: error.message });
-    }
-});
-
-app.post('/api/admin/topusers/list', async (req, res) => {
-    try {
-        const { type, limit } = req.body;
-        const limitNum = Math.min(parseInt(limit) || 20, 100);
-
-        const validTypes = {
-            'gram_balance': 'gram_balance',
-            'total_referrals': 'total_referrals',
-            'verified_referrals': 'verified_referrals'
-        };
-
-        const column = validTypes[type] || 'gram_balance';
-
-        const { data, error } = await supabase
-            .from('users')
-            .select('id, first_name, photo_url, ' + column)
-            .order(column, { ascending: false })
-            .limit(limitNum);
-
-        if (error) throw error;
-
-        const formattedData = (data || []).map(u => ({
-            user_id: u.id,
-            first_name: u.first_name || 'User',
-            photo_url: u.photo_url || 'https://i.ibb.co/W4FRWY3z/c53854a65b5a.jpg',
-            value: type === 'gram_balance'
-                ? parseFloat((u.gram_balance || 0).toFixed(5))
-                : (u[column] || 0)
-        }));
-
-        res.json({ success: true, data: formattedData });
-    } catch (error) {
-        logError('/api/admin/topusers/list', error, { type: req.body?.type });
-        res.status(500).json({ success: false, error: error.message });
-    }
-});
-
-app.get('/api/health', (req, res) => {
-    res.json({ status: 'ok', timestamp: Date.now() });
-});
-
+app.get('/api/health', (req, res) => res.json({ status: 'ok', timestamp: Date.now() }));
 app.get('*', (req, res) => {
-    if (!req.path.startsWith('/api')) {
-        res.sendFile(path.join(__dirname, 'admin.html'));
-    }
+  if (!req.path.startsWith('/api')) res.sendFile(path.join(__dirname, 'admin.html'));
 });
 
 const PORT = process.env.PORT || 8081;
 app.listen(PORT, '0.0.0.0', () => {
-    console.log(`PIRATES DROP Admin Panel running on port ${PORT}`);
+  console.log(`KOP Admin Panel running on port ${PORT}`);
 });
