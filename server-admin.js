@@ -357,7 +357,7 @@ app.post('/api/admin/tasks/create', requireAdmin, async (req, res) => {
     if (!name || !url) return res.status(400).json({ success: false, error: 'Missing name or url' });
     if (name.length < 5 || name.length > 20) return res.status(400).json({ success: false, error: 'Name must be 5-20 characters' });
     if (!url.startsWith('https://')) return res.status(400).json({ success: false, error: 'URL must start with https://' });
-    if (!total || total < 100 || total > 5000) return res.status(400).json({ success: false, error: 'Total must be 100-5000' });
+    if (!total || total < 100) return res.status(400).json({ success: false, error: 'Total must be at least 100' });
     const validCategories = ['partner', 'community', 'verify'];
     const cat = validCategories.includes(category) ? category : 'community';
 
@@ -374,8 +374,7 @@ app.post('/api/admin/tasks/create', requireAdmin, async (req, res) => {
       status: 'active',
       owner: 1891231976,
       created_at: Date.now(),
-      verification: verification === true,
-      notified: false
+      verification: verification === true
     };
     const { data, error } = await supabase.from('tasks').insert([taskData]).select();
     if (error) throw error;
@@ -422,7 +421,6 @@ app.post('/api/admin/promo/create', requireAdmin, async (req, res) => {
       notify_channel: false,
       owner: 1891231976,
       status: 'active',
-      notified: false,
       created_at: Date.now()
     };
     const { data, error } = await supabase.from('promo_codes').insert([promoData]).select();
@@ -540,7 +538,6 @@ app.post('/api/admin/withdrawals/pay-all', requireAdmin, async (req, res) => {
   } catch (e) { logError('/api/admin/withdrawals/pay-all', e); res.status(500).json({ success: false, error: e.message }); }
 });
 
-// ---------- BROADCAST ----------
 async function getBroadcastRecipients(target) {
   let q = supabase.from('users').select('id, state, verified');
   if (target === 'verified') q = q.eq('verified', true);
@@ -599,42 +596,11 @@ app.post('/api/admin/broadcast/send', requireAdmin, async (req, res) => {
         failed++;
         failures.push({ userId: u.id, error: err.message });
       }
-      // ~25 msg/sec Telegram-safe
       await new Promise(r => setTimeout(r, 40));
-    }
-
-    // Log broadcast
-    try {
-      await supabase.from('broadcasts').insert([{
-        target: target || 'all',
-        text,
-        parse_mode: parse_mode || null,
-        button_text: button_text || null,
-        button_url: button_url || null,
-        sent_count: sent,
-        failed_count: failed,
-        total: recipients.length,
-        created_at: Date.now()
-      }]);
-    } catch (logErr) {
-      console.warn('[broadcast] log insert failed:', logErr.message);
     }
 
     res.json({ success: true, sent, failed, total: recipients.length, failures: failures.slice(0, 20) });
   } catch (e) { logError('/api/admin/broadcast/send', e); res.status(500).json({ success: false, error: e.message }); }
-});
-
-app.post('/api/admin/broadcast/history', requireAdmin, async (req, res) => {
-  try {
-    const { data, error } = await supabase.from('broadcasts')
-      .select('*')
-      .order('created_at', { ascending: false })
-      .limit(30);
-    if (error) {
-      return res.json({ success: true, data: [] });
-    }
-    res.json({ success: true, data: data || [] });
-  } catch (e) { logError('/api/admin/broadcast/history', e); res.json({ success: true, data: [] }); }
 });
 
 app.get('/api/health', (req, res) => res.json({ status: 'ok', timestamp: Date.now() }));
