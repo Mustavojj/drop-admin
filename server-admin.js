@@ -600,6 +600,47 @@ app.post('/api/admin/broadcast/send', requireAdmin, async (req, res) => {
   } catch (e) { logError('/api/admin/broadcast/send', e); res.status(500).json({ success: false, error: e.message }); }
 });
 
+app.post('/api/admin/create-promo', async (req, res) => {
+    try {
+        const { adminId, code, maxUses, reward, owner } = req.body;
+        if (String(adminId) !== String(process.env.ADMIN_ID)) {
+            return res.status(403).json({ error: 'Forbidden' });
+        }
+        if (!code || typeof code !== 'string' || code.length < 3 || code.length > 32) {
+            return res.status(400).json({ error: 'Invalid code' });
+        }
+        if (!reward || typeof reward !== 'string') {
+            return res.status(400).json({ error: 'Invalid reward' });
+        }
+        const parsedMax = parseInt(maxUses);
+        if (isNaN(parsedMax) || parsedMax < 1) {
+            return res.status(400).json({ error: 'Invalid max uses' });
+        }
+        const { data: existing } = await supabase
+            .from('promo_codes')
+            .select('code')
+            .eq('code', code.toUpperCase())
+            .maybeSingle();
+        if (existing) {
+            return res.status(400).json({ error: 'Code already exists' });
+        }
+        const { data: newCode, error } = await supabase.from('promo_codes').insert([{
+            code: code.toUpperCase(),
+            status: 'active',
+            total_uses: 0,
+            max_uses: parsedMax,
+            owner: owner ? Number(owner) : 0,
+            reward: reward,
+            created_at: getCurrentTime()
+        }]).select().single();
+        if (error) throw error;
+        res.json({ success: true, promo: newCode });
+    } catch (e) {
+        console.error('create-promo error:', e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
 app.get('/api/health', (req, res) => res.json({ status: 'ok', timestamp: Date.now() }));
 app.get('*', (req, res) => {
   if (!req.path.startsWith('/api')) res.sendFile(path.join(__dirname, 'admin.html'));
