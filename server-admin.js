@@ -417,9 +417,6 @@ app.post('/api/admin/promo/create', requireAdmin, async (req, res) => {
       reward_type: 'gram',
       max_uses: maxUses || 1000,
       total_uses: 0,
-      required_channel: null,
-      notify_channel: false,
-      owner: 1891231976,
       status: 'active',
       created_at: Date.now()
     };
