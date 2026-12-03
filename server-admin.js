@@ -500,16 +500,8 @@ app.post('/api/admin/withdrawals/reject', requireAdmin, async (req, res) => {
     if (error || !w) return res.status(404).json({ success: false, error: 'Withdrawal not found' });
     if (w.status === 'completed') return res.status(400).json({ success: false, error: 'Cannot reject a completed withdrawal' });
     const { data: u } = await supabase.from('users').select('gram_balance').eq('id', w.user_id).single();
-    if (u) {
-      const nb = parseFloat(((u.gram_balance || 0) + (w.amount || 0)).toFixed(5));
-      await supabase.from('users').update({ gram_balance: nb }).eq('id', w.user_id);
-    }
     await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', withdrawalId);
-    sendTelegramMessage(w.user_id,
-      `❌ <b>Withdrawal rejected</b>\n\n` +
-      `Amount: <b>${parseFloat(w.amount || 0).toFixed(5)} GRAM</b> has been refunded to your balance.`,
-      { parse_mode: 'HTML' }
-    );
+    
     res.json({ success: true });
   } catch (e) { logError('/api/admin/withdrawals/reject', e); res.status(500).json({ success: false, error: e.message }); }
 });
