@@ -40,6 +40,15 @@ function getCurrentTime() {
   return Date.now();
 }
 
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function createSession(ip) {
   const token = crypto.randomBytes(32).toString('hex');
   const expiresAt = Date.now() + SESSION_TTL_MS;
@@ -165,6 +174,18 @@ async function sendPayoutsChannelMessage(text, replyMarkup = null) {
   }
 }
 
+async function getUserDisplayName(userId) {
+  try {
+    const { data } = await supabase.from('users').select('first_name').eq('id', userId).single();
+    let name = (data?.first_name || 'User').trim();
+    if (!name) name = 'User';
+    if (name.length > 15) name = name.slice(0, 15) + '…';
+    return name;
+  } catch {
+    return 'User';
+  }
+}
+
 function buildExplorerMarkup(txHash) {
   if (!txHash) return null;
   return { inline_keyboard: [[{ text: '🔎 View on explorer', url: `https://tonscan.org/tx/${txHash}` }]] };
@@ -223,10 +244,11 @@ async function processWithdrawalPayout(w) {
       ...(userMarkup ? { reply_markup: userMarkup } : {})
     });
 
+    const displayName = await getUserDisplayName(userId);
     const channelLines = [
       '🆕 <b>New Withdrawal Request!</b>',
       '',
-      `<b>- User:</b> <code>${userId}</code>`,
+      `<b>- User:</b> ${esc(displayName)}`,
       `<b>- Amount: ${net.toFixed(4)} GRAM</b>`,
       `<b>- Network: TONCOIN</b>`,
       `<b>- Status: ${newStatus === 'processing' ? 'Processing' : 'Confirmed'}</b>`,
@@ -300,10 +322,11 @@ async function checkPendingWithdrawals() {
             ...(userMarkup ? { reply_markup: userMarkup } : {})
           });
 
+          const displayName = await getUserDisplayName(w.user_id);
           const channelLines = [
             '🆕 <b>New Withdrawal Request!</b>',
             '',
-            `<b>- User:</b> <code>${w.user_id}</code>`,
+            `<b>- User:</b> ${esc(displayName)}`,
             `<b>- Amount: ${net.toFixed(4)} GRAM</b>`,
             `<b>- Network: TONCOIN</b>`,
             '<b>- Status: Confirmed</b>',
