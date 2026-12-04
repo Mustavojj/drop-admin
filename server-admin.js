@@ -197,26 +197,7 @@ async function processWithdrawalPayout(w) {
       tx_id: trackId,
       tx_hash: txHash
     }).eq('id', w.id);
-    console.log(`[payout] withdrawal ${w.id} processed: trackId=${trackId}, status=${newStatus}`);
-    sendTelegramMessage(userId,
-      `✅ <b>Withdrawal processed</b>\n\n` +
-      `Amount: <b>${amount.toFixed(5)} GRAM</b>\n` +
-      `Wallet: <code>${w.wallet}</code>\n` +
-      `TxID: <code>${trackId}</code>\n` +
-      (txHash ? `Hash: <code>${txHash}</code>\n` : '') +
-      `Status: <b>${newStatus === 'processing' ? 'Processing' : 'Completed'}</b>`,
-      { parse_mode: 'HTML' }
-    );
-    await sendPayoutsChannelMessage([
-      '🆕 <b>New Withdrawal Request!</b>',
-      '',
-      `User: <code>${userId}</code>`,
-      `Amount: <b>${amount.toFixed(5)}</b> GRAM`,
-      `Wallet: <code>${w.wallet}</code>`,
-      `Status: <b>${newStatus === 'processing' ? 'Processing' : 'Confirmed'}</b>`,
-      '',
-      '🚀 <b>Keep working to earn more</b>'
-    ].join('\n'));
+    
     return { ok: true, trackId, txHash, status: newStatus };
   } catch (e) {
     console.error(`[payout] exception for withdrawal ${w.id}:`, e.message, e.stack);
@@ -270,9 +251,9 @@ async function checkPendingWithdrawals() {
           const lines = [
             '✅ <b>Your Withdrawal Approved!</b>',
             '',
-            `Amount: <b>${amountTotal}</b> GRAM`,
-            `Fee: <b>${fee}</b> GRAM`,
-            `Received Amount: <b>${net}</b> GRAM`,
+            `<b>- Amount: ${Number(net).toFixed(4)} GRAM</b>`,
+            `<b>- Network: TONCOIN</b>`,
+            `<b>- Status: Confirmed</b>`,
             '',
             '🚀 <b>Keep working to earn more!</b>'
           ];
@@ -285,9 +266,10 @@ async function checkPendingWithdrawals() {
           await sendPayoutsChannelMessage([
             '🆕 <b>New Withdrawal Request!</b>',
             '',
-            `User: <code>${w.user_id}</code>`,
-            `Amount: <b>${net}</b> GRAM`,
-            'Status: <b>Confirmed</b>',
+            `<b>- User:</b> <code>${w.user_id}</code>`,
+            `<b>- Amount: ${Number(net).toFixed(4)} GRAM</b>`,
+            `<b>- Network: TONCOIN</b>`,
+            '<b>- Status: Confirmed</b>',
             '',
             '🚀 <b>Keep working to earn more</b>'
           ].join('\n'));
