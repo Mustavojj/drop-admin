@@ -530,7 +530,6 @@ app.post('/api/admin/promo/create', requireAdmin, async (req, res) => {
   try {
     const { code, reward, maxUses } = req.body;
     if (!code || !reward) return res.status(400).json({ success: false, error: 'Missing code or reward' });
-    if (code.length !== 8) return res.status(400).json({ success: false, error: 'Code must be exactly 8 characters' });
     const promoData = {
       code: String(code).toUpperCase(),
       reward: String(reward),
