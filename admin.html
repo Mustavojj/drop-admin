@@ -610,7 +610,6 @@ function copyText(text) {
     toast('Copied!', 'success');
   });
 }
-document.addEventListener('longpress', (e) => {});
 
 let longPressTimer = null;
 document.addEventListener('mousedown', (e) => {
@@ -623,7 +622,6 @@ document.addEventListener('mousedown', (e) => {
 });
 document.addEventListener('mouseup', () => { clearTimeout(longPressTimer); });
 document.addEventListener('mouseleave', () => { clearTimeout(longPressTimer); });
-
 document.addEventListener('touchstart', (e) => {
   const el = e.target.closest('.selectable');
   if (!el) return;
@@ -947,12 +945,14 @@ async function loadWithdrawals() {
           <div class="row"><span class="label">Wallet:</span><span class="mono selectable" style="font-size:11px;">${esc(w.wallet||'N/A')}</span></div>
           <div class="row"><span class="label">Date:</span><span class="selectable">${formatDate(w.timestamp)}</span></div>
           ${w.tx_id ? `<div class="row"><span class="label">TxID:</span><span class="mono selectable" style="font-size:11px;">${esc(w.tx_id)}</span></div>` : ''}
+          ${w.tx_hash ? `<div class="row"><span class="label">Hash:</span><span class="mono selectable" style="font-size:11px;">${esc(w.tx_hash)}</span></div>` : ''}
         </div>
         <div class="list-card-actions">
           ${w.status==='pending' || w.status==='failed'
             ? `<button class="btn btn-success btn-sm" onclick="paySingle(${w.id})"><i class="fas fa-paper-plane"></i> Pay Now</button>` : ''}
           ${w.status==='pending'
             ? `<button class="btn btn-danger btn-sm" onclick="rejectWithdrawal(${w.id})"><i class="fas fa-times"></i> Reject</button>` : ''}
+          <button class="btn btn-ghost btn-sm" onclick="deleteWithdrawal(${w.id})"><i class="fas fa-trash"></i> Delete</button>
         </div>
       </div>`;
   }).join('');
@@ -965,9 +965,15 @@ async function paySingle(id) {
   }, false);
 }
 async function rejectWithdrawal(id) {
-  showConfirm('Reject Withdrawal', 'Reject and refund withdrawal #' + id + '?', async () => {
+  showConfirm('Reject Withdrawal', 'Reject withdrawal #' + id + '? (No refund)', async () => {
     const r = await apiCall('/admin/withdrawals/reject', { withdrawalId: id });
-    if (r && r.success) { toast('Withdrawal rejected & refunded', 'success'); loadWithdrawals(); }
+    if (r && r.success) { toast('Withdrawal rejected', 'success'); loadWithdrawals(); }
+  });
+}
+async function deleteWithdrawal(id) {
+  showConfirm('Delete Withdrawal', 'Permanently DELETE withdrawal #' + id + ' from database?', async () => {
+    const r = await apiCall('/admin/withdrawals/delete', { withdrawalId: id });
+    if (r && r.success) { toast('Withdrawal deleted', 'success'); loadWithdrawals(); }
   });
 }
 async function bulkPayPending() {
