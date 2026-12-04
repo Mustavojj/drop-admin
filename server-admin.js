@@ -78,7 +78,7 @@ function validateNumber(v, min = 0, max = Infinity) { return typeof v === 'numbe
 class OxaPay {
   constructor({ apiKey, sandbox }) {
     this.apiKey = apiKey;
-    this.baseUrl = sandbox ? 'https://api-sandbox.oxapay.com/merchants' : 'https://api.oxapay.com/merchants';
+    this.baseUrl = sandbox ? 'https://sandbox.oxapay.com/v1' : 'https://api.oxapay.com/v1';
   }
   async request(endpoint, payload) {
     const url = `${this.baseUrl}${endpoint}`;
@@ -86,14 +86,16 @@ class OxaPay {
       'payout_api_key': this.apiKey,
       'Content-Type': 'application/json'
     };
+    console.log(`[OxaPay] POST ${url}`, JSON.stringify(payload));
     const response = await fetch(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(payload)
     });
     const text = await response.text();
+    console.log(`[OxaPay] ${response.status} → ${text}`);
     let result;
-    try { result = JSON.parse(text); } catch { throw new Error('Invalid response from OxaPay'); }
+    try { result = JSON.parse(text); } catch { throw new Error('Invalid response from OxaPay: ' + text); }
     if (!response.ok || result.status !== 200) {
       throw new Error(result.message || result.error || `HTTP ${response.status}`);
     }
@@ -114,7 +116,6 @@ class OxaPay {
     return { ...result, trackId: trackId || 'N/A', status, txHash, success: true };
   }
 }
-
 function getOxaPay() {
   const apiKey = process.env.OXAPAY_API_KEY;
   if (!apiKey) throw new Error('OXAPAY_API_KEY missing');
@@ -145,6 +146,7 @@ async function processWithdrawalPayout(w) {
       console.error(`[payout] invalid amount for withdrawal ${w.id}:`, w.gram_amount);
       return { ok: false, reason: 'invalid amount' };
     }
+    
     const oxa = getOxaPay();
     const payout = await oxa.createPayout({
       toAddress: w.wallet,
