@@ -651,7 +651,7 @@ app.post('/api/admin/topusers/list', requireAdmin, async (req, res) => {
 app.post('/api/admin/withdrawals/list', requireAdmin, async (req, res) => {
   try {
     const { status, userId } = req.body;
-    let q = supabase.from('withdrawals').select('*').order('timestamp', { ascending: false }).limit(200);
+    let q = supabase.from('withdrawals').select('*').order('timestamp', { ascending: true }).limit(200);
     if (status) q = q.eq('status', status);
     if (userId && validateUserId(userId)) q = q.eq('user_id', Number(userId));
     const { data, error } = await q;
