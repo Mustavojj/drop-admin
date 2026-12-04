@@ -143,22 +143,31 @@ function sendTelegramMessage(chatId, text, options = {}) {
   }).then(r => r.json()).catch(() => ({ ok: false }));
 }
 
-async function sendPayoutsChannelMessage(text) {
+async function sendPayoutsChannelMessage(text, replyMarkup = null) {
   if (!process.env.BOT_TOKEN) return;
   try {
-    await fetch(`https://api.telegram.org/bot${process.env.BOT_TOKEN}/sendMessage`, {
+    const payload = {
+      chat_id: PAYOUTS_CHANNEL,
+      text,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true
+    };
+    if (replyMarkup) payload.reply_markup = replyMarkup;
+    const res = await fetch(`https://api.telegram.org/bot${process.env.BOT_TOKEN}/sendMessage`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: PAYOUTS_CHANNEL,
-        text,
-        parse_mode: 'HTML',
-        disable_web_page_preview: true
-      })
+      body: JSON.stringify(payload)
     });
+    const data = await res.json();
+    if (!data.ok) console.error('[payoutsChannel] failed:', data.description);
   } catch (e) {
     console.error('[sendPayoutsChannelMessage] error:', e.message);
   }
+}
+
+function buildExplorerMarkup(txHash) {
+  if (!txHash) return null;
+  return { inline_keyboard: [[{ text: '🔎 View on explorer', url: `https://tonscan.org/tx/${txHash}` }]] };
 }
 
 async function processWithdrawalPayout(w) {
@@ -197,7 +206,35 @@ async function processWithdrawalPayout(w) {
       tx_id: trackId,
       tx_hash: txHash
     }).eq('id', w.id);
-    
+
+    const net = Number(w.gram_amount || w.amount || 0);
+    const userLines = [
+      '✅ <b>Your Withdrawal Approved!</b>',
+      '',
+      `<b>- Amount: ${net.toFixed(4)} GRAM</b>`,
+      `<b>- Network: TONCOIN</b>`,
+      `<b>- Status: ${newStatus === 'processing' ? 'Processing' : 'Confirmed'}</b>`,
+      '',
+      '🚀 <b>Keep working to earn more!</b>'
+    ];
+    const userMarkup = buildExplorerMarkup(txHash);
+    await sendTelegramMessage(userId, userLines.join('\n'), {
+      parse_mode: 'HTML',
+      ...(userMarkup ? { reply_markup: userMarkup } : {})
+    });
+
+    const channelLines = [
+      '🆕 <b>New Withdrawal Request!</b>',
+      '',
+      `<b>- User:</b> <code>${userId}</code>`,
+      `<b>- Amount: ${net.toFixed(4)} GRAM</b>`,
+      `<b>- Network: TONCOIN</b>`,
+      `<b>- Status: ${newStatus === 'processing' ? 'Processing' : 'Confirmed'}</b>`,
+      '',
+      '🚀 <b>Keep working to earn more</b>'
+    ];
+    await sendPayoutsChannelMessage(channelLines.join('\n'), buildExplorerMarkup(txHash));
+
     return { ok: true, trackId, txHash, status: newStatus };
   } catch (e) {
     console.error(`[payout] exception for withdrawal ${w.id}:`, e.message, e.stack);
@@ -248,31 +285,33 @@ async function checkPendingWithdrawals() {
         const net = Number(w.gram_amount || Math.max(0, amountTotal - fee));
 
         if (isSuccess) {
-          const lines = [
+          const finalHash = updates.tx_hash || txHash || w.tx_hash || null;
+          const userLines = [
             '✅ <b>Your Withdrawal Approved!</b>',
             '',
-            `<b>- Amount: ${Number(net).toFixed(4)} GRAM</b>`,
+            `<b>- Amount: ${net.toFixed(4)} GRAM</b>`,
             `<b>- Network: TONCOIN</b>`,
             `<b>- Status: Confirmed</b>`,
             '',
             '🚀 <b>Keep working to earn more!</b>'
           ];
-          const buttons = [];
-          if (txHash) {
-            buttons.push([{ text: '🔎 View on explorer', url: `https://tonscan.org/tx/${txHash}` }]);
-          }
-          const replyMarkup = buttons.length ? { inline_keyboard: buttons } : undefined;
-          await sendTelegramMessage(w.user_id, lines.join('\n'), { parse_mode: 'HTML', ...(replyMarkup ? { reply_markup: replyMarkup } : {}) });
-          await sendPayoutsChannelMessage([
+          const userMarkup = buildExplorerMarkup(finalHash);
+          await sendTelegramMessage(w.user_id, userLines.join('\n'), {
+            parse_mode: 'HTML',
+            ...(userMarkup ? { reply_markup: userMarkup } : {})
+          });
+
+          const channelLines = [
             '🆕 <b>New Withdrawal Request!</b>',
             '',
             `<b>- User:</b> <code>${w.user_id}</code>`,
-            `<b>- Amount: ${Number(net).toFixed(4)} GRAM</b>`,
+            `<b>- Amount: ${net.toFixed(4)} GRAM</b>`,
             `<b>- Network: TONCOIN</b>`,
             '<b>- Status: Confirmed</b>',
             '',
             '🚀 <b>Keep working to earn more</b>'
-          ].join('\n'));
+          ];
+          await sendPayoutsChannelMessage(channelLines.join('\n'), buildExplorerMarkup(finalHash));
         } else if (isFail) {
           await sendTelegramMessage(w.user_id,
             `❌ <b>Withdrawal Failed</b>\n\nAmount: <b>${net.toFixed(5)} GRAM</b>\nStatus: <b>${updates.status}</b>`,
