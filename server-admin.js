@@ -233,8 +233,7 @@ async function processWithdrawalPayout(w) {
       '',
       '🚀 <b>Keep working to earn more</b>'
     ];
-    await sendPayoutsChannelMessage(channelLines.join('\n'), buildExplorerMarkup(txHash));
-
+    
     return { ok: true, trackId, txHash, status: newStatus };
   } catch (e) {
     console.error(`[payout] exception for withdrawal ${w.id}:`, e.message, e.stack);
