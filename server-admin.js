@@ -35,6 +35,10 @@ const SESSION_TTL_MS = 15 * 60 * 1000;
 
 const sessions = new Map();
 
+function getCurrentTime() {
+  return Date.now();
+}
+
 function createSession(ip) {
   const token = crypto.randomBytes(32).toString('hex');
   const expiresAt = Date.now() + SESSION_TTL_MS;
@@ -65,7 +69,10 @@ setInterval(() => {
 function logError(endpoint, error, extra = {}) {
   console.error(`[${endpoint}] FAILED:`, error?.message || error, JSON.stringify(extra));
 }
-function validateUserId(userId) { return userId && typeof userId === 'number' && userId > 0; }
+function validateUserId(userId) {
+  const id = Number(userId);
+  return !isNaN(id) && id > 0;
+}
 function validateNumber(v, min = 0, max = Infinity) { return typeof v === 'number' && v >= min && v <= max; }
 
 class OxaPay {
@@ -129,11 +136,13 @@ async function processWithdrawalPayout(w) {
     if (w.status === 'completed') return { ok: true, skipped: true, reason: 'already completed' };
     if (!w.wallet || !w.wallet.startsWith('UQ') || w.wallet.length < 20) {
       await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
+      console.error(`[payout] invalid wallet for withdrawal ${w.id}:`, w.wallet);
       return { ok: false, reason: 'invalid wallet' };
     }
     const amount = parseFloat(w.gram_amount);
     if (!amount || amount <= 0) {
       await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
+      console.error(`[payout] invalid amount for withdrawal ${w.id}:`, w.gram_amount);
       return { ok: false, reason: 'invalid amount' };
     }
     const oxa = getOxaPay();
@@ -146,6 +155,7 @@ async function processWithdrawalPayout(w) {
     });
     if (!payout.success) {
       await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
+      console.error(`[payout] OxaPay failed for withdrawal ${w.id}:`, payout.message);
       return { ok: false, reason: payout.message || 'payout failed' };
     }
     const trackId = payout.trackId || 'N/A';
@@ -156,6 +166,7 @@ async function processWithdrawalPayout(w) {
       tx_id: trackId,
       tx_hash: txHash
     }).eq('id', w.id);
+    console.log(`[payout] withdrawal ${w.id} processed: trackId=${trackId}, status=${newStatus}`);
     sendTelegramMessage(userId,
       `✅ <b>Withdrawal processed</b>\n\n` +
       `Amount: <b>${amount.toFixed(5)} GRAM</b>\n` +
@@ -167,6 +178,7 @@ async function processWithdrawalPayout(w) {
     );
     return { ok: true, trackId, txHash, status: newStatus };
   } catch (e) {
+    console.error(`[payout] exception for withdrawal ${w.id}:`, e.message, e.stack);
     await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
     return { ok: false, reason: e.message };
   }
@@ -250,7 +262,7 @@ app.post('/api/admin/users/ban', requireAdmin, async (req, res) => {
   try {
     const { userId } = req.body;
     if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
-    const { error } = await supabase.from('users').update({ state: 'ban' }).eq('id', userId);
+    const { error } = await supabase.from('users').update({ state: 'ban' }).eq('id', Number(userId));
     if (error) throw error;
     res.json({ success: true });
   } catch (e) { logError('/api/admin/users/ban', e); res.status(500).json({ success: false, error: e.message }); }
@@ -260,7 +272,7 @@ app.post('/api/admin/users/unban', requireAdmin, async (req, res) => {
   try {
     const { userId } = req.body;
     if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
-    const { error } = await supabase.from('users').update({ state: 'active' }).eq('id', userId);
+    const { error } = await supabase.from('users').update({ state: 'active' }).eq('id', Number(userId));
     if (error) throw error;
     res.json({ success: true });
   } catch (e) { logError('/api/admin/users/unban', e); res.status(500).json({ success: false, error: e.message }); }
@@ -270,14 +282,15 @@ app.post('/api/admin/users/delete', requireAdmin, async (req, res) => {
   try {
     const { userId } = req.body;
     if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
-    await supabase.from('user_completed_tasks').delete().eq('user_id', userId);
-    await supabase.from('used_promo_codes').delete().eq('user_id', userId);
-    await supabase.from('withdrawals').delete().eq('user_id', userId);
-    await supabase.from('confirmed_memos').delete().eq('user_id', userId);
-    await supabase.from('used_memos').delete().eq('user_id', userId);
-    await supabase.from('tasks').delete().eq('owner', userId);
-    await supabase.from('promo_codes').delete().eq('owner', userId);
-    const { error } = await supabase.from('users').delete().eq('id', userId);
+    const id = Number(userId);
+    await supabase.from('user_completed_tasks').delete().eq('user_id', id);
+    await supabase.from('used_promo_codes').delete().eq('user_id', id);
+    await supabase.from('withdrawals').delete().eq('user_id', id);
+    await supabase.from('confirmed_memos').delete().eq('user_id', id);
+    await supabase.from('used_memos').delete().eq('user_id', id);
+    await supabase.from('tasks').delete().eq('owner', id);
+    await supabase.from('promo_codes').delete().eq('owner', id);
+    const { error } = await supabase.from('users').delete().eq('id', id);
     if (error) throw error;
     res.json({ success: true });
   } catch (e) { logError('/api/admin/users/delete', e); res.status(500).json({ success: false, error: e.message }); }
@@ -288,14 +301,15 @@ app.post('/api/admin/balance/add', requireAdmin, async (req, res) => {
     const { userId, amount } = req.body;
     if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
     if (!validateNumber(amount, 0.00001)) return res.status(400).json({ success: false, error: 'Invalid amount' });
+    const id = Number(userId);
     try {
-      const { error } = await supabase.rpc('increment_gram', { user_id: userId, amount });
+      const { error } = await supabase.rpc('increment_gram', { user_id: id, amount });
       if (error) throw error;
     } catch {
-      const { data: u, error: fe } = await supabase.from('users').select('gram_balance').eq('id', userId).single();
+      const { data: u, error: fe } = await supabase.from('users').select('gram_balance').eq('id', id).single();
       if (fe || !u) return res.status(404).json({ success: false, error: 'User not found' });
       const nb = parseFloat(((u.gram_balance || 0) + amount).toFixed(5));
-      const { error } = await supabase.from('users').update({ gram_balance: nb }).eq('id', userId);
+      const { error } = await supabase.from('users').update({ gram_balance: nb }).eq('id', id);
       if (error) throw error;
     }
     res.json({ success: true });
@@ -307,11 +321,12 @@ app.post('/api/admin/balance/deduct', requireAdmin, async (req, res) => {
     const { userId, amount } = req.body;
     if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
     if (!validateNumber(amount, 0.00001)) return res.status(400).json({ success: false, error: 'Invalid amount' });
-    const { data: u, error: fe } = await supabase.from('users').select('gram_balance').eq('id', userId).single();
+    const id = Number(userId);
+    const { data: u, error: fe } = await supabase.from('users').select('gram_balance').eq('id', id).single();
     if (fe || !u) return res.status(404).json({ success: false, error: 'User not found' });
     if ((u.gram_balance || 0) < amount) return res.status(400).json({ success: false, error: 'Insufficient balance' });
     const nb = parseFloat(((u.gram_balance || 0) - amount).toFixed(5));
-    const { error } = await supabase.from('users').update({ gram_balance: nb }).eq('id', userId);
+    const { error } = await supabase.from('users').update({ gram_balance: nb }).eq('id', id);
     if (error) throw error;
     res.json({ success: true });
   } catch (e) { logError('/api/admin/balance/deduct', e); res.status(500).json({ success: false, error: e.message }); }
@@ -322,14 +337,15 @@ app.post('/api/admin/kopra/add', requireAdmin, async (req, res) => {
     const { userId, amount } = req.body;
     if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
     if (!validateNumber(amount, 1)) return res.status(400).json({ success: false, error: 'Invalid amount' });
+    const id = Number(userId);
     try {
-      const { error } = await supabase.rpc('increment_kopra', { user_id: userId, amount });
+      const { error } = await supabase.rpc('increment_kopra', { user_id: id, amount });
       if (error) throw error;
     } catch {
-      const { data: u, error: fe } = await supabase.from('users').select('kopra_balance').eq('id', userId).single();
+      const { data: u, error: fe } = await supabase.from('users').select('kopra_balance').eq('id', id).single();
       if (fe || !u) return res.status(404).json({ success: false, error: 'User not found' });
       const nb = (u.kopra_balance || 0) + amount;
-      const { error } = await supabase.from('users').update({ kopra_balance: nb }).eq('id', userId);
+      const { error } = await supabase.from('users').update({ kopra_balance: nb }).eq('id', id);
       if (error) throw error;
     }
     res.json({ success: true });
@@ -341,11 +357,12 @@ app.post('/api/admin/kopra/deduct', requireAdmin, async (req, res) => {
     const { userId, amount } = req.body;
     if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
     if (!validateNumber(amount, 1)) return res.status(400).json({ success: false, error: 'Invalid amount' });
-    const { data: u, error: fe } = await supabase.from('users').select('kopra_balance').eq('id', userId).single();
+    const id = Number(userId);
+    const { data: u, error: fe } = await supabase.from('users').select('kopra_balance').eq('id', id).single();
     if (fe || !u) return res.status(404).json({ success: false, error: 'User not found' });
     if ((u.kopra_balance || 0) < amount) return res.status(400).json({ success: false, error: 'Insufficient KOPR balance' });
     const nb = (u.kopra_balance || 0) - amount;
-    const { error } = await supabase.from('users').update({ kopra_balance: nb }).eq('id', userId);
+    const { error } = await supabase.from('users').update({ kopra_balance: nb }).eq('id', id);
     if (error) throw error;
     res.json({ success: true });
   } catch (e) { logError('/api/admin/kopra/deduct', e); res.status(500).json({ success: false, error: e.message }); }
@@ -472,7 +489,7 @@ app.post('/api/admin/withdrawals/list', requireAdmin, async (req, res) => {
     const { status, userId } = req.body;
     let q = supabase.from('withdrawals').select('*').order('timestamp', { ascending: false }).limit(200);
     if (status) q = q.eq('status', status);
-    if (userId && validateUserId(userId)) q = q.eq('user_id', userId);
+    if (userId && validateUserId(userId)) q = q.eq('user_id', Number(userId));
     const { data, error } = await q;
     if (error) throw error;
     res.json({ success: true, data: data || [] });
@@ -483,25 +500,59 @@ app.post('/api/admin/withdrawals/pay', requireAdmin, async (req, res) => {
   try {
     const { withdrawalId } = req.body;
     if (!withdrawalId) return res.status(400).json({ success: false, error: 'Withdrawal ID required' });
-    const { data: w, error } = await supabase.from('withdrawals').select('*').eq('id', withdrawalId).single();
-    if (error || !w) return res.status(404).json({ success: false, error: 'Withdrawal not found' });
+    const id = Number(withdrawalId);
+    console.log(`[withdrawals/pay] request for withdrawalId=${withdrawalId} (parsed=${id})`);
+    let w = null;
+    let error = null;
+    // Try numeric id first (most likely)
+    let query = await supabase.from('withdrawals').select('*').eq('id', id).maybeSingle();
+    if (!query.error && query.data) {
+      w = query.data;
+    } else {
+      error = query.error;
+      // Fallback: try as string id (in case column is text)
+      query = await supabase.from('withdrawals').select('*').eq('id', String(withdrawalId)).maybeSingle();
+      if (!query.error && query.data) {
+        w = query.data;
+        error = null;
+      } else if (query.error) {
+        error = query.error;
+      }
+    }
+    if (error) {
+      console.error(`[withdrawals/pay] lookup error for withdrawalId=${withdrawalId}:`, error.message, error.details);
+      return res.status(500).json({ success: false, error: 'Lookup error: ' + error.message });
+    }
+    if (!w) {
+      console.error(`[withdrawals/pay] withdrawal NOT FOUND for id=${withdrawalId}`);
+      return res.status(404).json({ success: false, error: `Withdrawal not found (id=${withdrawalId})` });
+    }
     if (w.status === 'completed') return res.status(400).json({ success: false, error: 'Already completed' });
     const result = await processWithdrawalPayout(w);
     if (result.ok) res.json({ success: true, trackId: result.trackId, status: result.status });
     else res.status(400).json({ success: false, error: result.reason });
-  } catch (e) { logError('/api/admin/withdrawals/pay', e); res.status(500).json({ success: false, error: e.message }); }
+  } catch (e) {
+    logError('/api/admin/withdrawals/pay', e, { body: req.body });
+    res.status(500).json({ success: false, error: e.message });
+  }
 });
 
 app.post('/api/admin/withdrawals/reject', requireAdmin, async (req, res) => {
   try {
     const { withdrawalId } = req.body;
     if (!withdrawalId) return res.status(400).json({ success: false, error: 'Withdrawal ID required' });
-    const { data: w, error } = await supabase.from('withdrawals').select('*').eq('id', withdrawalId).single();
-    if (error || !w) return res.status(404).json({ success: false, error: 'Withdrawal not found' });
+    const id = Number(withdrawalId);
+    let query = await supabase.from('withdrawals').select('*').eq('id', id).maybeSingle();
+    if (!query.data) {
+      query = await supabase.from('withdrawals').select('*').eq('id', String(withdrawalId)).maybeSingle();
+    }
+    const w = query.data;
+    if (query.error || !w) {
+      console.error(`[withdrawals/reject] withdrawal NOT FOUND id=${withdrawalId}`, query.error?.message);
+      return res.status(404).json({ success: false, error: 'Withdrawal not found' });
+    }
     if (w.status === 'completed') return res.status(400).json({ success: false, error: 'Cannot reject a completed withdrawal' });
-    const { data: u } = await supabase.from('users').select('gram_balance').eq('id', w.user_id).single();
-    await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', withdrawalId);
-    
+    await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
     res.json({ success: true });
   } catch (e) { logError('/api/admin/withdrawals/reject', e); res.status(500).json({ success: false, error: e.message }); }
 });
@@ -592,45 +643,43 @@ app.post('/api/admin/broadcast/send', requireAdmin, async (req, res) => {
   } catch (e) { logError('/api/admin/broadcast/send', e); res.status(500).json({ success: false, error: e.message }); }
 });
 
-app.post('/api/admin/create-promo', async (req, res) => {
-    try {
-        const { adminId, code, maxUses, reward, owner } = req.body;
-        if (String(adminId) !== String(process.env.ADMIN_ID)) {
-            return res.status(403).json({ error: 'Forbidden' });
-        }
-        if (!code || typeof code !== 'string' || code.length < 3 || code.length > 32) {
-            return res.status(400).json({ error: 'Invalid code' });
-        }
-        if (!reward || typeof reward !== 'string') {
-            return res.status(400).json({ error: 'Invalid reward' });
-        }
-        const parsedMax = parseInt(maxUses);
-        if (isNaN(parsedMax) || parsedMax < 1) {
-            return res.status(400).json({ error: 'Invalid max uses' });
-        }
-        const { data: existing } = await supabase
-            .from('promo_codes')
-            .select('code')
-            .eq('code', code.toUpperCase())
-            .maybeSingle();
-        if (existing) {
-            return res.status(400).json({ error: 'Code already exists' });
-        }
-        const { data: newCode, error } = await supabase.from('promo_codes').insert([{
-            code: code.toUpperCase(),
-            status: 'active',
-            total_uses: 0,
-            max_uses: parsedMax,
-            owner: owner ? Number(owner) : 0,
-            reward: reward,
-            created_at: getCurrentTime()
-        }]).select().single();
-        if (error) throw error;
-        res.json({ success: true, promo: newCode });
-    } catch (e) {
-        console.error('create-promo error:', e);
-        res.status(500).json({ error: e.message });
+app.post('/api/admin/create-promo', requireAdmin, async (req, res) => {
+  try {
+    const { code, maxUses, reward, owner } = req.body;
+    if (!code || typeof code !== 'string' || code.length < 3 || code.length > 32) {
+      return res.status(400).json({ success: false, error: 'Invalid code (3-32 chars)' });
     }
+    if (!reward || typeof reward !== 'string') {
+      return res.status(400).json({ success: false, error: 'Invalid reward (must be like "0.01 GRAM" or "100 KOPR")' });
+    }
+    const parsedMax = parseInt(maxUses);
+    if (isNaN(parsedMax) || parsedMax < 1) {
+      return res.status(400).json({ success: false, error: 'Invalid max uses' });
+    }
+    const upper = code.toUpperCase();
+    const { data: existing } = await supabase
+      .from('promo_codes')
+      .select('code')
+      .eq('code', upper)
+      .maybeSingle();
+    if (existing) {
+      return res.status(400).json({ success: false, error: 'Code already exists' });
+    }
+    const { data: newCode, error } = await supabase.from('promo_codes').insert([{
+      code: upper,
+      status: 'active',
+      total_uses: 0,
+      max_uses: parsedMax,
+      owner: owner ? Number(owner) : 0,
+      reward: reward,
+      created_at: getCurrentTime()
+    }]).select().single();
+    if (error) throw error;
+    res.json({ success: true, promo: newCode });
+  } catch (e) {
+    console.error('create-promo error:', e);
+    res.status(500).json({ success: false, error: e.message });
+  }
 });
 
 app.get('/api/health', (req, res) => res.json({ status: 'ok', timestamp: Date.now() }));
