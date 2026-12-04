@@ -1012,7 +1012,6 @@ async function createPromo() {
   const rewardType = document.getElementById('promo-reward-type').value;
   const rewardAmount = parseFloat(document.getElementById('promo-reward-amount').value) || 0.01;
   const maxUses = parseInt(document.getElementById('promo-max-uses').value) || 1000;
-  if (!code || code.length !== 8) { toast('Code must be 8 chars', 'warning'); return; }
   if (rewardAmount <= 0) { toast('Reward amount must be positive', 'warning'); return; }
   const rewardText = `${rewardAmount} ${rewardType}`;
   const btn = document.getElementById('promo-create-btn');
