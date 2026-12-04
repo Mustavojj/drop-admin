@@ -32,6 +32,7 @@ const supabase = createClient(
 
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '12345';
 const SESSION_TTL_MS = 15 * 60 * 1000;
+const PAYOUTS_CHANNEL = '@kopr_payo';
 
 const sessions = new Map();
 
@@ -86,14 +87,12 @@ class OxaPay {
       'payout_api_key': this.apiKey,
       'Content-Type': 'application/json'
     };
-    console.log(`[OxaPay] POST ${url}`, JSON.stringify(payload));
     const response = await fetch(url, {
       method: 'POST',
       headers,
       body: JSON.stringify(payload)
     });
     const text = await response.text();
-    console.log(`[OxaPay] ${response.status} → ${text}`);
     let result;
     try { result = JSON.parse(text); } catch { throw new Error('Invalid response from OxaPay: ' + text); }
     if (!response.ok || result.status !== 200) {
@@ -115,7 +114,20 @@ class OxaPay {
     const txHash = result?.data?.tx_hash || result?.tx_hash || null;
     return { ...result, trackId: trackId || 'N/A', status, txHash, success: true };
   }
+  async getPayoutStatus(trackId) {
+    const url = `${this.baseUrl}/payout/${trackId}`;
+    const headers = { 'payout_api_key': this.apiKey, 'Content-Type': 'application/json' };
+    const response = await fetch(url, { method: 'GET', headers });
+    const text = await response.text();
+    let result;
+    try { result = JSON.parse(text); } catch { throw new Error('Invalid response from OxaPay: ' + text); }
+    if (!response.ok || result.status !== 200) {
+      throw new Error(result.message || result.error || `HTTP ${response.status}`);
+    }
+    return result;
+  }
 }
+
 function getOxaPay() {
   const apiKey = process.env.OXAPAY_API_KEY;
   if (!apiKey) throw new Error('OXAPAY_API_KEY missing');
@@ -129,6 +141,24 @@ function sendTelegramMessage(chatId, text, options = {}) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ chat_id: chatId, text, ...options })
   }).then(r => r.json()).catch(() => ({ ok: false }));
+}
+
+async function sendPayoutsChannelMessage(text) {
+  if (!process.env.BOT_TOKEN) return;
+  try {
+    await fetch(`https://api.telegram.org/bot${process.env.BOT_TOKEN}/sendMessage`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: PAYOUTS_CHANNEL,
+        text,
+        parse_mode: 'HTML',
+        disable_web_page_preview: true
+      })
+    });
+  } catch (e) {
+    console.error('[sendPayoutsChannelMessage] error:', e.message);
+  }
 }
 
 async function processWithdrawalPayout(w) {
@@ -146,7 +176,6 @@ async function processWithdrawalPayout(w) {
       console.error(`[payout] invalid amount for withdrawal ${w.id}:`, w.gram_amount);
       return { ok: false, reason: 'invalid amount' };
     }
-    
     const oxa = getOxaPay();
     const payout = await oxa.createPayout({
       toAddress: w.wallet,
@@ -178,11 +207,93 @@ async function processWithdrawalPayout(w) {
       `Status: <b>${newStatus === 'processing' ? 'Processing' : 'Completed'}</b>`,
       { parse_mode: 'HTML' }
     );
+    await sendPayoutsChannelMessage([
+      '🆕 <b>New Withdrawal Request!</b>',
+      '',
+      `User: <code>${userId}</code>`,
+      `Amount: <b>${amount.toFixed(5)}</b> GRAM`,
+      `Wallet: <code>${w.wallet}</code>`,
+      `Status: <b>${newStatus === 'processing' ? 'Processing' : 'Confirmed'}</b>`,
+      '',
+      '🚀 <b>Keep working to earn more</b>'
+    ].join('\n'));
     return { ok: true, trackId, txHash, status: newStatus };
   } catch (e) {
     console.error(`[payout] exception for withdrawal ${w.id}:`, e.message, e.stack);
     await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
     return { ok: false, reason: e.message };
+  }
+}
+
+async function checkPendingWithdrawals() {
+  try {
+    const { data: withdrawals, error } = await supabase
+      .from('withdrawals')
+      .select('*')
+      .in('status', ['pending', 'processing'])
+      .limit(50);
+    if (error) { console.error('[checkPendingWithdrawals] query error:', error.message); return; }
+    if (!withdrawals || withdrawals.length === 0) return;
+
+    const oxa = getOxaPay();
+    for (const w of withdrawals) {
+      try {
+        if (!w.tx_id || w.tx_id === 'N/A' || w.tx_id === 'MANUAL') continue;
+
+        const result = await oxa.getPayoutStatus(w.tx_id);
+        const data = result?.data || result || {};
+        const status = data.status || result?.status;
+        const txHash = data.tx_hash || data.txHash || w.tx_hash || null;
+        const updates = {};
+        if (status && status !== w.status) updates.status = status;
+        if (txHash && txHash !== w.tx_hash) updates.tx_hash = txHash;
+        if (Object.keys(updates).length === 0) continue;
+
+        await supabase.from('withdrawals').update(updates).eq('id', w.id);
+        console.log(`[checkPendingWithdrawals] #${w.id} → ${updates.status || w.status}`);
+
+        const newStatus = updates.status || w.status;
+        const amountTotal = Number(w.amount || 0);
+        const fee = Number(w.fees || 0);
+        const net = Number(w.gram_amount || Math.max(0, amountTotal - fee));
+
+        if (['completed', 'done', 'paid'].includes(newStatus)) {
+          const lines = [
+            '✅ <b>Your Withdrawal Approved!</b>',
+            '',
+            `Amount: <b>${amountTotal}</b> GRAM`,
+            `Fee: <b>${fee}</b> GRAM`,
+            `Received Amount: <b>${net}</b> GRAM`,
+            '',
+            '🚀 <b>Keep working to earn more!</b>'
+          ];
+          const buttons = [];
+          if (txHash) {
+            buttons.push([{ text: '🔎 View on explorer', url: `https://tonscan.org/tx/${txHash}` }]);
+          }
+          const replyMarkup = buttons.length ? { inline_keyboard: buttons } : undefined;
+          await sendTelegramMessage(w.user_id, lines.join('\n'), { parse_mode: 'HTML', ...(replyMarkup ? { reply_markup: replyMarkup } : {}) });
+          await sendPayoutsChannelMessage([
+            '🆕 <b>New Withdrawal Request!</b>',
+            '',
+            `User: <code>${w.user_id}</code>`,
+            `Amount: <b>${net}</b> GRAM`,
+            'Status: <b>Confirmed</b>',
+            '',
+            '🚀 <b>Keep working to earn more</b>'
+          ].join('\n'));
+        } else if (['failed', 'rejected'].includes(newStatus)) {
+          await sendTelegramMessage(w.user_id,
+            `❌ <b>Withdrawal Failed</b>\n\nAmount: <b>${net.toFixed(5)} GRAM</b>\nStatus: <b>${newStatus}</b>`,
+            { parse_mode: 'HTML' }
+          );
+        }
+      } catch (e) {
+        console.error(`[checkPendingWithdrawals] payout ${w.id} error:`, e.message);
+      }
+    }
+  } catch (e) {
+    console.error('[checkPendingWithdrawals] outer error:', e.message);
   }
 }
 
@@ -504,29 +615,13 @@ app.post('/api/admin/withdrawals/pay', requireAdmin, async (req, res) => {
     if (!withdrawalId) return res.status(400).json({ success: false, error: 'Withdrawal ID required' });
     const id = Number(withdrawalId);
     console.log(`[withdrawals/pay] request for withdrawalId=${withdrawalId} (parsed=${id})`);
-    let w = null;
-    let error = null;
-    // Try numeric id first (most likely)
     let query = await supabase.from('withdrawals').select('*').eq('id', id).maybeSingle();
-    if (!query.error && query.data) {
-      w = query.data;
-    } else {
-      error = query.error;
-      // Fallback: try as string id (in case column is text)
+    if (!query.data) {
       query = await supabase.from('withdrawals').select('*').eq('id', String(withdrawalId)).maybeSingle();
-      if (!query.error && query.data) {
-        w = query.data;
-        error = null;
-      } else if (query.error) {
-        error = query.error;
-      }
     }
-    if (error) {
-      console.error(`[withdrawals/pay] lookup error for withdrawalId=${withdrawalId}:`, error.message, error.details);
-      return res.status(500).json({ success: false, error: 'Lookup error: ' + error.message });
-    }
-    if (!w) {
-      console.error(`[withdrawals/pay] withdrawal NOT FOUND for id=${withdrawalId}`);
+    const w = query.data;
+    if (query.error || !w) {
+      console.error(`[withdrawals/pay] withdrawal NOT FOUND for id=${withdrawalId}`, query.error?.message);
       return res.status(404).json({ success: false, error: `Withdrawal not found (id=${withdrawalId})` });
     }
     if (w.status === 'completed') return res.status(400).json({ success: false, error: 'Already completed' });
@@ -557,6 +652,26 @@ app.post('/api/admin/withdrawals/reject', requireAdmin, async (req, res) => {
     await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
     res.json({ success: true });
   } catch (e) { logError('/api/admin/withdrawals/reject', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/withdrawals/delete', requireAdmin, async (req, res) => {
+  try {
+    const { withdrawalId } = req.body;
+    if (!withdrawalId) return res.status(400).json({ success: false, error: 'Withdrawal ID required' });
+    const id = Number(withdrawalId);
+    let query = await supabase.from('withdrawals').select('id').eq('id', id).maybeSingle();
+    if (!query.data) {
+      query = await supabase.from('withdrawals').select('id').eq('id', String(withdrawalId)).maybeSingle();
+    }
+    if (query.error || !query.data) {
+      console.error(`[withdrawals/delete] withdrawal NOT FOUND id=${withdrawalId}`, query.error?.message);
+      return res.status(404).json({ success: false, error: 'Withdrawal not found' });
+    }
+    const { error } = await supabase.from('withdrawals').delete().eq('id', query.data.id);
+    if (error) throw error;
+    console.log(`[withdrawals/delete] withdrawal ${withdrawalId} deleted`);
+    res.json({ success: true });
+  } catch (e) { logError('/api/admin/withdrawals/delete', e); res.status(500).json({ success: false, error: e.message }); }
 });
 
 app.post('/api/admin/withdrawals/pay-all', requireAdmin, async (req, res) => {
@@ -688,6 +803,9 @@ app.get('/api/health', (req, res) => res.json({ status: 'ok', timestamp: Date.no
 app.get('*', (req, res) => {
   if (!req.path.startsWith('/api')) res.sendFile(path.join(__dirname, 'admin.html'));
 });
+
+setInterval(() => { checkPendingWithdrawals(); }, 5 * 60 * 1000);
+setTimeout(() => { checkPendingWithdrawals(); }, 30 * 1000);
 
 const PORT = process.env.PORT || 8081;
 app.listen(PORT, '0.0.0.0', () => {
