@@ -242,22 +242,31 @@ async function checkPendingWithdrawals() {
 
         const result = await oxa.getPayoutStatus(w.tx_id);
         const data = result?.data || result || {};
-        const status = data.status || result?.status;
+        const rawStatus = data.status || result?.status;
         const txHash = data.tx_hash || data.txHash || w.tx_hash || null;
+        if (!rawStatus && !txHash) continue;
+
+        const successStatuses = ['completed', 'done', 'paid', 'confirmed', 'confirming'];
+        const failStatuses = ['failed', 'rejected', 'canceled', 'cancelled'];
+        const isSuccess = successStatuses.includes(rawStatus);
+        const isFail = failStatuses.includes(rawStatus);
+
         const updates = {};
-        if (status && status !== w.status) updates.status = status;
+        if (isSuccess) updates.status = 'completed';
+        else if (isFail) updates.status = 'failed';
+        else if (rawStatus && rawStatus !== w.status) updates.status = rawStatus;
         if (txHash && txHash !== w.tx_hash) updates.tx_hash = txHash;
+
         if (Object.keys(updates).length === 0) continue;
 
         await supabase.from('withdrawals').update(updates).eq('id', w.id);
         console.log(`[checkPendingWithdrawals] #${w.id} → ${updates.status || w.status}`);
 
-        const newStatus = updates.status || w.status;
         const amountTotal = Number(w.amount || 0);
         const fee = Number(w.fees || 0);
         const net = Number(w.gram_amount || Math.max(0, amountTotal - fee));
 
-        if (['completed', 'done', 'paid'].includes(newStatus)) {
+        if (isSuccess) {
           const lines = [
             '✅ <b>Your Withdrawal Approved!</b>',
             '',
@@ -282,9 +291,9 @@ async function checkPendingWithdrawals() {
             '',
             '🚀 <b>Keep working to earn more</b>'
           ].join('\n'));
-        } else if (['failed', 'rejected'].includes(newStatus)) {
+        } else if (isFail) {
           await sendTelegramMessage(w.user_id,
-            `❌ <b>Withdrawal Failed</b>\n\nAmount: <b>${net.toFixed(5)} GRAM</b>\nStatus: <b>${newStatus}</b>`,
+            `❌ <b>Withdrawal Failed</b>\n\nAmount: <b>${net.toFixed(5)} GRAM</b>\nStatus: <b>${updates.status}</b>`,
             { parse_mode: 'HTML' }
           );
         }
