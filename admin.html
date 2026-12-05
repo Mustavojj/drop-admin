@@ -910,11 +910,15 @@ async function deleteTask(taskId) {
   });
 }
 
+let withdrawalsCache = new Map();
+
 function clearWithdrawalFilters() {
   document.getElementById('withdrawal-search-user').value = '';
   document.getElementById('withdrawal-search-status').value = '';
   document.getElementById('withdrawals-container').innerHTML = '';
+  withdrawalsCache.clear();
 }
+
 async function loadWithdrawals() {
   const userId = document.getElementById('withdrawal-search-user').value;
   const status = document.getElementById('withdrawal-search-status').value;
@@ -924,58 +928,100 @@ async function loadWithdrawals() {
   if (!r || !r.success) { c.innerHTML = '<div class="empty-state"><i class="fas fa-inbox"></i><p>No withdrawals</p></div>'; return; }
   const ws = r.data || [];
   if (!ws.length) { c.innerHTML = '<div class="empty-state"><i class="fas fa-inbox"></i><p>No withdrawals found</p></div>'; return; }
-  c.innerHTML = ws.map(w => {
-    const sc = w.status==='completed' ? 'badge-completed'
-      : w.status==='pending' ? 'badge-pending'
-      : w.status==='processing' ? 'badge-processing'
-      : 'badge-rejected';
-    return `
-      <div class="list-card">
-        <div class="list-card-header">
-          <div class="list-card-title">
-            <span class="list-card-name selectable">${formatGram(w.gram_amount||0)} GRAM</span>
-            <span class="list-card-id selectable">#${w.id}</span>
-          </div>
-          <span class="badge ${sc}">${esc(w.status)}</span>
-        </div>
-        <div class="list-card-body">
-          <div class="row"><span class="label">User:</span><span class="selectable">${w.user_id}</span></div>
-          <div class="row"><span class="label">Amount:</span><span class="selectable">${formatGram(w.amount||0)} GRAM</span></div>
-          <div class="row"><span class="label">Fees:</span><span class="selectable">${formatGram(w.fees||0)} GRAM</span></div>
-          <div class="row"><span class="label">Wallet:</span><span class="mono selectable" style="font-size:11px;">${esc(w.wallet||'N/A')}</span></div>
-          <div class="row"><span class="label">Date:</span><span class="selectable">${formatDate(w.timestamp)}</span></div>
-          ${w.tx_id ? `<div class="row"><span class="label">TxID:</span><span class="mono selectable" style="font-size:11px;">${esc(w.tx_id)}</span></div>` : ''}
-          ${w.tx_hash ? `<div class="row"><span class="label">Hash:</span><span class="mono selectable" style="font-size:11px;">${esc(w.tx_hash)}</span></div>` : ''}
-        </div>
-        <div class="list-card-actions">
-          ${w.status==='pending' || w.status==='failed'
-            ? `<button class="btn btn-success btn-sm" onclick="paySingle(${w.id})"><i class="fas fa-paper-plane"></i> Pay Now</button>` : ''}
-          ${w.status==='pending'
-            ? `<button class="btn btn-danger btn-sm" onclick="rejectWithdrawal(${w.id})"><i class="fas fa-times"></i> Reject</button>` : ''}
-          <button class="btn btn-ghost btn-sm" onclick="deleteWithdrawal(${w.id})"><i class="fas fa-trash"></i> Delete</button>
-        </div>
-      </div>`;
-  }).join('');
+
+  withdrawalsCache.clear();
+  ws.forEach(w => withdrawalsCache.set(w.id, w));
+
+  c.innerHTML = ws.map(w => renderWithdrawalCard(w)).join('');
 }
+
+function renderWithdrawalCard(w) {
+  const sc = w.status==='completed' ? 'badge-completed'
+    : w.status==='pending' ? 'badge-pending'
+    : w.status==='processing' ? 'badge-processing'
+    : 'badge-rejected';
+  return `
+    <div class="list-card" id="withdrawal-card-${w.id}" data-withdrawal-id="${w.id}">
+      <div class="list-card-header">
+        <div class="list-card-title">
+          <span class="list-card-name selectable">${formatGram(w.gram_amount||0)} GRAM</span>
+          <span class="list-card-id selectable">#${w.id}</span>
+        </div>
+        <span class="badge ${sc}" id="withdrawal-status-${w.id}">${esc(w.status)}</span>
+      </div>
+      <div class="list-card-body">
+        <div class="row"><span class="label">User:</span><span class="selectable">${w.user_id}</span></div>
+        <div class="row"><span class="label">Amount:</span><span class="selectable">${formatGram(w.amount||0)} GRAM</span></div>
+        <div class="row"><span class="label">Fees:</span><span class="selectable">${formatGram(w.fees||0)} GRAM</span></div>
+        <div class="row"><span class="label">Wallet:</span><span class="mono selectable" style="font-size:11px;">${esc(w.wallet||'N/A')}</span></div>
+        <div class="row"><span class="label">Date:</span><span class="selectable">${formatDate(w.timestamp)}</span></div>
+        ${w.tx_id ? `<div class="row"><span class="label">TxID:</span><span class="mono selectable" style="font-size:11px;">${esc(w.tx_id)}</span></div>` : ''}
+        ${w.tx_hash ? `<div class="row"><span class="label">Hash:</span><span class="mono selectable" style="font-size:11px;">${esc(w.tx_hash)}</span></div>` : ''}
+      </div>
+      <div class="list-card-actions" id="withdrawal-actions-${w.id}">
+        ${w.status==='pending' || w.status==='failed'
+          ? `<button class="btn btn-success btn-sm" onclick="paySingle(${w.id})"><i class="fas fa-paper-plane"></i> Pay Now</button>` : ''}
+        ${w.status==='pending'
+          ? `<button class="btn btn-danger btn-sm" onclick="rejectWithdrawal(${w.id})"><i class="fas fa-times"></i> Reject</button>` : ''}
+        <button class="btn btn-ghost btn-sm" onclick="deleteWithdrawal(${w.id})"><i class="fas fa-trash"></i> Delete</button>
+      </div>
+    </div>`;
+}
+
+function updateWithdrawalCard(id, updates) {
+  const w = withdrawalsCache.get(id);
+  if (!w) return;
+  Object.assign(w, updates);
+  const card = document.getElementById(`withdrawal-card-${id}`);
+  if (!card) return;
+  card.outerHTML = renderWithdrawalCard(w);
+}
+
+function removeWithdrawalCard(id) {
+  withdrawalsCache.delete(id);
+  const card = document.getElementById(`withdrawal-card-${id}`);
+  if (card) card.remove();
+  const container = document.getElementById('withdrawals-container');
+  if (container && !container.querySelector('.list-card')) {
+    container.innerHTML = '<div class="empty-state"><i class="fas fa-inbox"></i><p>No withdrawals found</p></div>';
+  }
+}
+
 async function paySingle(id) {
   showConfirm('Pay Withdrawal', 'Send payout for withdrawal #' + id + ' via OxaPay?', async () => {
     const r = await apiCall('/admin/withdrawals/pay', { withdrawalId: id });
-    if (r && r.success) { toast('Payout sent!', 'success'); loadWithdrawals(); }
-    else if (r && r.error) { toast(r.error, 'error'); }
+    if (r && r.success) {
+      toast('Payout sent!', 'success');
+      updateWithdrawalCard(id, {
+        status: r.status === 'processing' ? 'processing' : 'completed',
+        tx_id: r.trackId || undefined
+      });
+    } else if (r && r.error) {
+      toast(r.error, 'error');
+    }
   }, false);
 }
+
 async function rejectWithdrawal(id) {
   showConfirm('Reject Withdrawal', 'Reject withdrawal #' + id + '? (No refund)', async () => {
     const r = await apiCall('/admin/withdrawals/reject', { withdrawalId: id });
-    if (r && r.success) { toast('Withdrawal rejected', 'success'); loadWithdrawals(); }
+    if (r && r.success) {
+      toast('Withdrawal rejected', 'success');
+      removeWithdrawalCard(id);
+    }
   });
 }
+
 async function deleteWithdrawal(id) {
   showConfirm('Delete Withdrawal', 'Permanently DELETE withdrawal #' + id + ' from database?', async () => {
     const r = await apiCall('/admin/withdrawals/delete', { withdrawalId: id });
-    if (r && r.success) { toast('Withdrawal deleted', 'success'); loadWithdrawals(); }
+    if (r && r.success) {
+      toast('Withdrawal deleted', 'success');
+      removeWithdrawalCard(id);
+    }
   });
 }
+
 async function bulkPayPending() {
   showConfirm('Bulk Pay', 'Approve ALL pending withdrawals via OxaPay and send payouts?', async () => {
     const btn = document.getElementById('bulk-pay-btn');
@@ -984,10 +1030,18 @@ async function bulkPayPending() {
     btn.disabled = false; btn.innerHTML = '<i class="fas fa-paper-plane"></i> Pay All Pending';
     if (r && r.success) {
       toast(`Processed ${r.processed} · Success ${r.success_count} · Failed ${r.failed_count}`, 'success');
-      loadWithdrawals();
+      (r.results || []).forEach(res => {
+        if (res.ok) {
+          updateWithdrawalCard(res.id, {
+            status: res.status === 'processing' ? 'processing' : 'completed',
+            tx_id: res.trackId || undefined
+          });
+        }
+      });
     }
   }, false);
 }
+
 async function bulkPayFailed() {
   showConfirm('Retry Failed', 'Retry all failed withdrawals via OxaPay?', async () => {
     const btn = document.getElementById('retry-failed-btn');
@@ -996,7 +1050,14 @@ async function bulkPayFailed() {
     btn.disabled = false; btn.innerHTML = '<i class="fas fa-redo"></i> Retry Failed';
     if (r && r.success) {
       toast(`Processed ${r.processed} · Success ${r.success_count} · Failed ${r.failed_count}`, 'success');
-      loadWithdrawals();
+      (r.results || []).forEach(res => {
+        if (res.ok) {
+          updateWithdrawalCard(res.id, {
+            status: res.status === 'processing' ? 'processing' : 'completed',
+            tx_id: res.trackId || undefined
+          });
+        }
+      });
     }
   }, false);
 }
@@ -1012,6 +1073,7 @@ async function createPromo() {
   const rewardType = document.getElementById('promo-reward-type').value;
   const rewardAmount = parseFloat(document.getElementById('promo-reward-amount').value) || 0.01;
   const maxUses = parseInt(document.getElementById('promo-max-uses').value) || 1000;
+  if (!code || code.length !== 8) { toast('Code must be 8 chars', 'warning'); return; }
   if (rewardAmount <= 0) { toast('Reward amount must be positive', 'warning'); return; }
   const rewardText = `${rewardAmount} ${rewardType}`;
   const btn = document.getElementById('promo-create-btn');
