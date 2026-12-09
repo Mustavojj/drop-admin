@@ -255,7 +255,8 @@ async function processWithdrawalPayout(w) {
       '',
       '🚀 <b>Keep working to earn more</b>'
     ];
-    
+    await sendPayoutsChannelMessage(channelLines.join('\n'), buildExplorerMarkup(txHash));
+
     return { ok: true, trackId, txHash, status: newStatus };
   } catch (e) {
     console.error(`[payout] exception for withdrawal ${w.id}:`, e.message, e.stack);
@@ -271,19 +272,34 @@ async function checkPendingWithdrawals() {
       .select('*')
       .in('status', ['pending', 'processing'])
       .limit(50);
-    if (error) { console.error('[checkPendingWithdrawals] query error:', error.message); return; }
-    if (!withdrawals || withdrawals.length === 0) return;
+    if (error) { console.error('[checkPendingWithdrawals] query error:', error.message); return { success: false, error: error.message, checked: 0, updated: 0, failed: 0, results: [] }; }
+    if (!withdrawals || withdrawals.length === 0) {
+      return { success: true, checked: 0, updated: 0, failed: 0, results: [], message: 'No pending or processing withdrawals' };
+    }
 
     const oxa = getOxaPay();
+    const results = [];
+    let updatedCount = 0;
+    let failCount = 0;
+
     for (const w of withdrawals) {
+      const item = { id: w.id, user_id: w.user_id, prev_status: w.status, new_status: null, tx_hash: null, note: '' };
       try {
-        if (!w.tx_id || w.tx_id === 'N/A' || w.tx_id === 'MANUAL') continue;
+        if (!w.tx_id || w.tx_id === 'N/A' || w.tx_id === 'MANUAL') {
+          item.note = 'skipped (no tx_id)';
+          results.push(item);
+          continue;
+        }
 
         const result = await oxa.getPayoutStatus(w.tx_id);
         const data = result?.data || result || {};
         const rawStatus = data.status || result?.status;
         const txHash = data.tx_hash || data.txHash || w.tx_hash || null;
-        if (!rawStatus && !txHash) continue;
+        if (!rawStatus && !txHash) {
+          item.note = 'skipped (no status/hash)';
+          results.push(item);
+          continue;
+        }
 
         const successStatuses = ['completed', 'done', 'paid', 'confirmed', 'confirming'];
         const failStatuses = ['failed', 'rejected', 'canceled', 'cancelled'];
@@ -296,10 +312,17 @@ async function checkPendingWithdrawals() {
         else if (rawStatus && rawStatus !== w.status) updates.status = rawStatus;
         if (txHash && txHash !== w.tx_hash) updates.tx_hash = txHash;
 
-        if (Object.keys(updates).length === 0) continue;
+        if (Object.keys(updates).length === 0) {
+          item.note = 'no change';
+          results.push(item);
+          continue;
+        }
 
         await supabase.from('withdrawals').update(updates).eq('id', w.id);
-        console.log(`[checkPendingWithdrawals] #${w.id} → ${updates.status || w.status}`);
+        updatedCount++;
+        item.new_status = updates.status || w.status;
+        item.tx_hash = txHash || null;
+        console.log(`[checkPendingWithdrawals] #${w.id} → ${item.new_status}`);
 
         const amountTotal = Number(w.amount || 0);
         const fee = Number(w.fees || 0);
@@ -335,19 +358,40 @@ async function checkPendingWithdrawals() {
           ];
           await sendPayoutsChannelMessage(channelLines.join('\n'), buildExplorerMarkup(finalHash));
         } else if (isFail) {
+          failCount++;
           await sendTelegramMessage(w.user_id,
             `❌ <b>Withdrawal Failed</b>\n\nAmount: <b>${net.toFixed(5)} GRAM</b>\nStatus: <b>${updates.status}</b>`,
             { parse_mode: 'HTML' }
           );
         }
+        results.push(item);
       } catch (e) {
+        item.note = 'error: ' + e.message;
+        results.push(item);
         console.error(`[checkPendingWithdrawals] payout ${w.id} error:`, e.message);
       }
     }
+
+    return { success: true, checked: withdrawals.length, updated: updatedCount, failed: failCount, results };
   } catch (e) {
     console.error('[checkPendingWithdrawals] outer error:', e.message);
+    return { success: false, error: e.message, checked: 0, updated: 0, failed: 0, results: [] };
   }
 }
+
+app.get('/api/check-withdrawals', async (req, res) => {
+  const secret = process.env.MANUAL_CHECK_KEY || 'change-me';
+  if (req.query.key !== secret) {
+    return res.status(403).json({ success: false, error: 'Forbidden' });
+  }
+  const startedAt = Date.now();
+  const result = await checkPendingWithdrawals();
+  return res.json({
+    ...result,
+    duration_ms: Date.now() - startedAt,
+    triggered_at: new Date().toISOString()
+  });
+});
 
 app.post('/api/admin/auth', async (req, res) => {
   try {
@@ -854,9 +898,6 @@ app.get('/api/health', (req, res) => res.json({ status: 'ok', timestamp: Date.no
 app.get('*', (req, res) => {
   if (!req.path.startsWith('/api')) res.sendFile(path.join(__dirname, 'admin.html'));
 });
-
-setInterval(() => { checkPendingWithdrawals(); }, 5 * 60 * 1000);
-setTimeout(() => { checkPendingWithdrawals(); }, 30 * 1000);
 
 const PORT = process.env.PORT || 8081;
 app.listen(PORT, '0.0.0.0', () => {
