@@ -239,10 +239,6 @@ async function processWithdrawalPayout(w) {
       '🚀 <b>Keep working to earn more!</b>'
     ];
     const userMarkup = buildExplorerMarkup(txHash);
-    await sendTelegramMessage(userId, userLines.join('\n'), {
-      parse_mode: 'HTML',
-      ...(userMarkup ? { reply_markup: userMarkup } : {})
-    });
 
     const displayName = await getUserDisplayName(userId);
     const channelLines = [
@@ -255,8 +251,7 @@ async function processWithdrawalPayout(w) {
       '',
       '🚀 <b>Keep working to earn more</b>'
     ];
-    await sendPayoutsChannelMessage(channelLines.join('\n'), buildExplorerMarkup(txHash));
-
+    
     return { ok: true, trackId, txHash, status: newStatus };
   } catch (e) {
     console.error(`[payout] exception for withdrawal ${w.id}:`, e.message, e.stack);
