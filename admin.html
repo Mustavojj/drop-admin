@@ -376,6 +376,7 @@ select.form-input{appearance:none;cursor:pointer;background-image:linear-gradien
             <option value="kopra_balance">Top KOPR Balance</option>
             <option value="total_referrals">Top Referrals</option>
             <option value="verified_referrals">Top Verified Referrals</option>
+            <option value="total_tasks_completed">Top Active Users (Tasks)</option>
           </select>
           <select class="form-input" id="topusers-limit">
             <option value="10">10</option><option value="20" selected>20</option><option value="50">50</option><option value="100">100</option>
@@ -405,6 +406,15 @@ select.form-input{appearance:none;cursor:pointer;background-image:linear-gradien
         </div>
         <div class="form-group">
           <label class="form-label">Message (HTML allowed)</label>
+          <div class="flex flex-wrap" style="gap:6px;margin-bottom:6px;">
+            <button type="button" class="btn btn-ghost btn-sm" onclick="wrapSelection('<b>','</b>')"><b>B</b></button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="wrapSelection('<i>','</i>')"><i>I</i></button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="wrapSelection('<code>','</code>')">{ }</button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="wrapSelection('<pre>','</pre>')">[ ]</button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="wrapSelection('<u>','</u>')"><u>U</u></button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="wrapSelection('<s>','</s>')"><s>S</s></button>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="wrapSelection('<a href=\'\'>','</a>')"><i class="fas fa-link"></i></button>
+          </div>
           <textarea class="form-input" id="broadcast-text" placeholder="<b>Hello!</b> This is a broadcast message."></textarea>
         </div>
         <div class="form-group">
@@ -416,14 +426,12 @@ select.form-input{appearance:none;cursor:pointer;background-image:linear-gradien
           </select>
         </div>
         <div class="form-group">
-          <label class="form-label">Button (Optional)</label>
-          <div class="grid-3">
-            <input class="form-input" id="broadcast-btn-text" placeholder="Button text">
-            <input class="form-input" id="broadcast-btn-url" placeholder="https://..." style="grid-column: span 2;">
-          </div>
+          <label class="form-label">Buttons (Optional)</label>
+          <div id="broadcast-buttons-list"></div>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="addBroadcastButton()"><i class="fas fa-plus"></i> Add Button</button>
         </div>
         <div class="filter-actions">
-          <button class="btn btn-primary" id="broadcast-preview-btn"><i class="fas fa-eye"></i> Preview Count</button>
+          <button class="btn btn-primary" id="broadcast-preview-btn"><i class="fas fa-eye"></i> Preview</button>
           <button class="btn btn-success" id="broadcast-send-btn"><i class="fas fa-paper-plane"></i> Send Broadcast</button>
         </div>
         <div id="broadcast-result" class="mt-12"></div>
@@ -609,6 +617,41 @@ function copyText(text) {
     ta.remove();
     toast('Copied!', 'success');
   });
+}
+
+function wrapSelection(open, close) {
+  const ta = document.getElementById('broadcast-text');
+  if (!ta) return;
+  const start = ta.selectionStart, end = ta.selectionEnd;
+  const text = ta.value;
+  const sel = text.slice(start, end);
+  ta.value = text.slice(0, start) + open + sel + close + text.slice(end);
+  ta.focus();
+  ta.selectionStart = start + open.length;
+  ta.selectionEnd = start + open.length + sel.length;
+}
+
+let broadcastButtons = [];
+function addBroadcastButton() { broadcastButtons.push({ text: '', url: '' }); renderBroadcastButtons(); }
+function removeBroadcastButton(i) { broadcastButtons.splice(i, 1); renderBroadcastButtons(); }
+function moveBroadcastButton(i, dir) {
+  const j = i + dir;
+  if (j < 0 || j >= broadcastButtons.length) return;
+  [broadcastButtons[i], broadcastButtons[j]] = [broadcastButtons[j], broadcastButtons[i]];
+  renderBroadcastButtons();
+}
+function updateBroadcastButton(i, field, val) { broadcastButtons[i][field] = val; }
+function renderBroadcastButtons() {
+  const el = document.getElementById('broadcast-buttons-list');
+  if (!el) return;
+  el.innerHTML = broadcastButtons.map((b, i) => `
+    <div class="flex" style="gap:6px;margin-bottom:6px;flex-wrap:wrap;">
+      <input class="form-input" placeholder="Button text" value="${esc(b.text)}" oninput="updateBroadcastButton(${i},'text',this.value)" style="flex:1;min-width:100px;">
+      <input class="form-input" placeholder="https://..." value="${esc(b.url)}" oninput="updateBroadcastButton(${i},'url',this.value)" style="flex:2;min-width:150px;">
+      <button type="button" class="btn btn-ghost btn-sm" onclick="moveBroadcastButton(${i},-1)"><i class="fas fa-arrow-up"></i></button>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="moveBroadcastButton(${i},1)"><i class="fas fa-arrow-down"></i></button>
+      <button type="button" class="btn btn-danger btn-sm" onclick="removeBroadcastButton(${i})"><i class="fas fa-trash"></i></button>
+    </div>`).join('');
 }
 
 let longPressTimer = null;
@@ -1132,7 +1175,7 @@ async function loadPromoCodes() {
   }).join('');
 }
 async function deletePromo(code) {
-  showConfirm('Delete Promo', 'Delete promo ' + code + '?', async () => {
+  showConfirm('Delete Promo', 'Permanently DELETE promo ' + code + ' from database?', async () => {
     const r = await apiCall('/admin/promo/delete', { code });
     if (r && r.success) { toast('Promo deleted', 'success'); loadPromoCodes(); }
   });
@@ -1169,21 +1212,34 @@ async function loadTopUsers() {
 
 async function previewBroadcast() {
   const target = document.getElementById('broadcast-target').value;
+  const text = document.getElementById('broadcast-text').value.trim();
   const c = document.getElementById('broadcast-result');
   c.innerHTML = '<div class="text-center mt-12"><span class="spinner"></span></div>';
   const r = await apiCall('/admin/broadcast/count', { target });
   if (!r || !r.success) { c.innerHTML = '<div class="text-muted">Failed to count</div>'; return; }
-  c.innerHTML = `<div class="badge badge-active" style="font-size:12px;padding:8px 14px;"><i class="fas fa-users"></i> ${r.count} recipients</div>`;
+  const validButtons = broadcastButtons.filter(b => b.text && b.url);
+  const btnPreview = validButtons.length
+    ? `<div style="margin-top:8px;display:flex;flex-direction:column;gap:4px;">${validButtons.map(b => `<div style="background:#172033;border-radius:8px;padding:8px 12px;text-align:center;color:var(--gold);font-size:12px;font-weight:700;">${esc(b.text)}</div>`).join('')}</div>`
+    : '';
+  c.innerHTML = `
+    <div class="badge badge-active" style="font-size:12px;padding:8px 14px;margin-bottom:8px;"><i class="fas fa-users"></i> ${r.count} recipients</div>
+    <div class="glass-card" style="margin-top:8px;">
+      <div class="text-muted" style="margin-bottom:6px;">Message Preview:</div>
+      <div style="background:#0b1220;border-radius:12px;padding:12px;">${text || '<span class="text-muted">Empty message</span>'}${btnPreview}</div>
+    </div>`;
 }
 
 async function sendBroadcast() {
   const target = document.getElementById('broadcast-target').value;
   const text = document.getElementById('broadcast-text').value.trim();
   const parse_mode = document.getElementById('broadcast-parse-mode').value;
-  const btnText = document.getElementById('broadcast-btn-text').value.trim();
-  const btnUrl = document.getElementById('broadcast-btn-url').value.trim();
 
   if (!text) { toast('Enter message text', 'warning'); return; }
+
+  const validButtons = broadcastButtons.filter(b => b.text && b.url);
+  const reply_markup = validButtons.length
+    ? { inline_keyboard: validButtons.map(b => [{ text: b.text, url: b.url }]) }
+    : null;
 
   showConfirm('Send Broadcast', `Send this message to "${target}" users?`, async () => {
     const btn = document.getElementById('broadcast-send-btn');
@@ -1192,8 +1248,7 @@ async function sendBroadcast() {
     c.innerHTML = '<div class="text-center mt-12"><span class="spinner"></span> Broadcasting (may take a while)...</div>';
 
     const r = await apiCall('/admin/broadcast/send', {
-      target, text, parse_mode: parse_mode || null,
-      button_text: btnText || null, button_url: btnUrl || null
+      target, text, parse_mode: parse_mode || null, reply_markup
     });
 
     btn.disabled = false; btn.innerHTML = '<i class="fas fa-paper-plane"></i> Send Broadcast';
