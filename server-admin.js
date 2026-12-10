@@ -33,6 +33,8 @@ const supabase = createClient(
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '12345';
 const SESSION_TTL_MS = 15 * 60 * 1000;
 const PAYOUTS_CHANNEL = '@kopr_payo';
+const BROADCAST_CONCURRENCY = 5;
+const BROADCAST_DELAY_MS = 50;
 
 const sessions = new Map();
 
@@ -229,17 +231,6 @@ async function processWithdrawalPayout(w) {
     }).eq('id', w.id);
 
     const net = Number(w.gram_amount || w.amount || 0);
-    const userLines = [
-      '✅ <b>Your Withdrawal Approved!</b>',
-      '',
-      `<b>- Amount: ${net.toFixed(4)} GRAM</b>`,
-      `<b>- Network: TONCOIN</b>`,
-      `<b>- Status: ${newStatus === 'processing' ? 'Processing' : 'Confirmed'}</b>`,
-      '',
-      '🚀 <b>Keep working to earn more!</b>'
-    ];
-    const userMarkup = buildExplorerMarkup(txHash);
-
     const displayName = await getUserDisplayName(userId);
     const channelLines = [
       '🆕 <b>New Withdrawal Request!</b>',
@@ -251,7 +242,8 @@ async function processWithdrawalPayout(w) {
       '',
       '🚀 <b>Keep working to earn more</b>'
     ];
-    
+    await sendPayoutsChannelMessage(channelLines.join('\n'), buildExplorerMarkup(txHash));
+
     return { ok: true, trackId, txHash, status: newStatus };
   } catch (e) {
     console.error(`[payout] exception for withdrawal ${w.id}:`, e.message, e.stack);
@@ -662,7 +654,9 @@ app.post('/api/admin/promo/delete', requireAdmin, async (req, res) => {
   try {
     const { code } = req.body;
     if (!code) return res.status(400).json({ success: false, error: 'Code required' });
-    await supabase.from('promo_codes').update({ status: 'deleted' }).eq('code', code);
+    await supabase.from('used_promo_codes').delete().eq('code', code);
+    const { error } = await supabase.from('promo_codes').delete().eq('code', code);
+    if (error) throw error;
     res.json({ success: true });
   } catch (e) { logError('/api/admin/promo/delete', e); res.status(500).json({ success: false, error: e.message }); }
 });
@@ -671,7 +665,13 @@ app.post('/api/admin/topusers/list', requireAdmin, async (req, res) => {
   try {
     const { type, limit } = req.body;
     const lim = Math.min(parseInt(limit) || 20, 100);
-    const valid = { gram_balance: 'gram_balance', kopra_balance: 'kopra_balance', total_referrals: 'total_referrals', verified_referrals: 'verified_referrals' };
+    const valid = {
+      gram_balance: 'gram_balance',
+      kopra_balance: 'kopra_balance',
+      total_referrals: 'total_referrals',
+      verified_referrals: 'verified_referrals',
+      total_tasks_completed: 'total_tasks_completed'
+    };
     const col = valid[type] || 'gram_balance';
     const { data, error } = await supabase.from('users').select('id, first_name, photo_url, ' + col).order(col, { ascending: false }).limit(lim);
     if (error) throw error;
@@ -786,14 +786,23 @@ app.post('/api/admin/withdrawals/pay-all', requireAdmin, async (req, res) => {
 });
 
 async function getBroadcastRecipients(target) {
-  let q = supabase.from('users').select('id, state, verified');
-  if (target === 'verified') q = q.eq('verified', true);
-  else if (target === 'unverified') q = q.eq('verified', false);
-  else if (target === 'banned') q = q.eq('state', 'ban');
-  else if (target === 'active') q = q.eq('state', 'active');
-  const { data, error } = await q.limit(100000);
-  if (error) throw error;
-  return data || [];
+  const all = [];
+  const pageSize = 1000;
+  let from = 0;
+  while (true) {
+    let q = supabase.from('users').select('id, state, verified').range(from, from + pageSize - 1);
+    if (target === 'verified') q = q.eq('verified', true);
+    else if (target === 'unverified') q = q.eq('verified', false);
+    else if (target === 'banned') q = q.eq('state', 'ban');
+    else if (target === 'active') q = q.eq('state', 'active');
+    const { data, error } = await q;
+    if (error) throw error;
+    if (!data || data.length === 0) break;
+    all.push(...data);
+    if (data.length < pageSize) break;
+    from += pageSize;
+  }
+  return all;
 }
 
 app.post('/api/admin/broadcast/count', requireAdmin, async (req, res) => {
@@ -806,7 +815,7 @@ app.post('/api/admin/broadcast/count', requireAdmin, async (req, res) => {
 
 app.post('/api/admin/broadcast/send', requireAdmin, async (req, res) => {
   try {
-    const { target, text, parse_mode, button_text, button_url } = req.body;
+    const { target, text, parse_mode, button_text, button_url, reply_markup } = req.body;
     if (!text || typeof text !== 'string' || !text.trim()) {
       return res.status(400).json({ success: false, error: 'Message text required' });
     }
@@ -818,18 +827,19 @@ app.post('/api/admin/broadcast/send', requireAdmin, async (req, res) => {
       return res.json({ success: true, sent: 0, failed: 0, total: 0 });
     }
 
-    const reply_markup = button_text && button_url ? {
-      inline_keyboard: [[{ text: button_text, url: button_url }]]
-    } : null;
+    let finalMarkup = reply_markup || null;
+    if (!finalMarkup && button_text && button_url) {
+      finalMarkup = { inline_keyboard: [[{ text: button_text, url: button_url }]] };
+    }
 
     let sent = 0, failed = 0;
     const failures = [];
 
-    for (const u of recipients) {
+    async function sendOne(u) {
       try {
         const payload = { chat_id: u.id, text };
         if (parse_mode) payload.parse_mode = parse_mode;
-        if (reply_markup) payload.reply_markup = reply_markup;
+        if (finalMarkup) payload.reply_markup = finalMarkup;
 
         const tgRes = await fetch(`https://api.telegram.org/bot${process.env.BOT_TOKEN}/sendMessage`, {
           method: 'POST',
@@ -843,7 +853,12 @@ app.post('/api/admin/broadcast/send', requireAdmin, async (req, res) => {
         failed++;
         failures.push({ userId: u.id, error: err.message });
       }
-      await new Promise(r => setTimeout(r, 40));
+      await new Promise(r => setTimeout(r, BROADCAST_DELAY_MS));
+    }
+
+    for (let i = 0; i < recipients.length; i += BROADCAST_CONCURRENCY) {
+      const batch = recipients.slice(i, i + BROADCAST_CONCURRENCY);
+      await Promise.all(batch.map(sendOne));
     }
 
     res.json({ success: true, sent, failed, total: recipients.length, failures: failures.slice(0, 20) });
