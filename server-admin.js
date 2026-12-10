@@ -242,8 +242,7 @@ async function processWithdrawalPayout(w) {
       '',
       '🚀 <b>Keep working to earn more</b>'
     ];
-    await sendPayoutsChannelMessage(channelLines.join('\n'), buildExplorerMarkup(txHash));
-
+    
     return { ok: true, trackId, txHash, status: newStatus };
   } catch (e) {
     console.error(`[payout] exception for withdrawal ${w.id}:`, e.message, e.stack);
@@ -346,10 +345,7 @@ async function checkPendingWithdrawals() {
           await sendPayoutsChannelMessage(channelLines.join('\n'), buildExplorerMarkup(finalHash));
         } else if (isFail) {
           failCount++;
-          await sendTelegramMessage(w.user_id,
-            `❌ <b>Withdrawal Failed</b>\n\nAmount: <b>${net.toFixed(5)} GRAM</b>\nStatus: <b>${updates.status}</b>`,
-            { parse_mode: 'HTML' }
-          );
+          
         }
         results.push(item);
       } catch (e) {
