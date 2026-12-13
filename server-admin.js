@@ -4,7 +4,7 @@ import path from 'path';
 import crypto from 'crypto';
 import rateLimit from 'express-rate-limit';
 import { fileURLToPath } from 'url';
-import { createClient } from '@supabase/supabase-js';
+import { Pool } from 'pg';
 import dotenv from 'dotenv';
 dotenv.config();
 
@@ -25,10 +25,41 @@ app.use(express.json());
 app.use(express.static(path.join(__dirname, '.')));
 app.use('/api/', limiter);
 
-const supabase = createClient(
-  process.env.SUPABASE_URL,
-  process.env.SUPABASE_KEY
-);
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: IS_PROD ? { rejectUnauthorized: false } : false,
+  max: 20,
+  idleTimeoutMillis: 30000,
+  connectionTimeoutMillis: 5000
+});
+
+pool.on('error', (err) => {
+  console.error('❌ Unexpected PostgreSQL pool error:', err.message);
+});
+
+(async () => {
+  try {
+    const client = await pool.connect();
+    await client.query('SELECT NOW()');
+    client.release();
+    console.log('✅ Database connected successfully!');
+  } catch (err) {
+    console.error('❌ Database connection failed:', err.message);
+    console.error('Make sure DATABASE_URL is set correctly.');
+  }
+})();
+
+async function dbQuery(text, params = []) {
+  try {
+    const result = await pool.query(text, params);
+    return result;
+  } catch (error) {
+    console.error('❌ DB Query Error:', error.message, '| Query:', text, '| Params:', params);
+    throw error;
+  }
+}
 
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '12345';
 const SESSION_TTL_MS = 15 * 60 * 1000;
@@ -178,8 +209,8 @@ async function sendPayoutsChannelMessage(text, replyMarkup = null) {
 
 async function getUserDisplayName(userId) {
   try {
-    const { data } = await supabase.from('users').select('first_name').eq('id', userId).single();
-    let name = (data?.first_name || 'User').trim();
+    const result = await dbQuery('SELECT first_name FROM users WHERE id = $1 LIMIT 1', [userId]);
+    let name = (result.rows[0]?.first_name || 'User').trim();
     if (!name) name = 'User';
     if (name.length > 15) name = name.slice(0, 15) + '…';
     return name;
@@ -198,13 +229,13 @@ async function processWithdrawalPayout(w) {
   try {
     if (w.status === 'completed') return { ok: true, skipped: true, reason: 'already completed' };
     if (!w.wallet || !w.wallet.startsWith('UQ') || w.wallet.length < 20) {
-      await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
+      await dbQuery('UPDATE withdrawals SET status = $1 WHERE id = $2', ['failed', w.id]);
       console.error(`[payout] invalid wallet for withdrawal ${w.id}:`, w.wallet);
       return { ok: false, reason: 'invalid wallet' };
     }
     const amount = parseFloat(w.gram_amount);
     if (!amount || amount <= 0) {
-      await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
+      await dbQuery('UPDATE withdrawals SET status = $1 WHERE id = $2', ['failed', w.id]);
       console.error(`[payout] invalid amount for withdrawal ${w.id}:`, w.gram_amount);
       return { ok: false, reason: 'invalid amount' };
     }
@@ -217,18 +248,17 @@ async function processWithdrawalPayout(w) {
       description: `KOP payout #${w.id} for user ${userId}`
     });
     if (!payout.success) {
-      await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
+      await dbQuery('UPDATE withdrawals SET status = $1 WHERE id = $2', ['failed', w.id]);
       console.error(`[payout] OxaPay failed for withdrawal ${w.id}:`, payout.message);
       return { ok: false, reason: payout.message || 'payout failed' };
     }
     const trackId = payout.trackId || 'N/A';
     const txHash = payout.txHash || null;
     const newStatus = payout.status || 'processing';
-    await supabase.from('withdrawals').update({
-      status: newStatus === 'processing' ? 'processing' : 'completed',
-      tx_id: trackId,
-      tx_hash: txHash
-    }).eq('id', w.id);
+    await dbQuery(
+      'UPDATE withdrawals SET status = $1, tx_id = $2, tx_hash = $3 WHERE id = $4',
+      [newStatus === 'processing' ? 'processing' : 'completed', trackId, txHash, w.id]
+    );
 
     const net = Number(w.gram_amount || w.amount || 0);
     const displayName = await getUserDisplayName(userId);
@@ -246,19 +276,17 @@ async function processWithdrawalPayout(w) {
     return { ok: true, trackId, txHash, status: newStatus };
   } catch (e) {
     console.error(`[payout] exception for withdrawal ${w.id}:`, e.message, e.stack);
-    await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
+    await dbQuery('UPDATE withdrawals SET status = $1 WHERE id = $2', ['failed', w.id]);
     return { ok: false, reason: e.message };
   }
 }
 
 async function checkPendingWithdrawals() {
   try {
-    const { data: withdrawals, error } = await supabase
-      .from('withdrawals')
-      .select('*')
-      .in('status', ['pending', 'processing'])
-      .limit(50);
-    if (error) { console.error('[checkPendingWithdrawals] query error:', error.message); return { success: false, error: error.message, checked: 0, updated: 0, failed: 0, results: [] }; }
+    const result = await dbQuery(
+      "SELECT * FROM withdrawals WHERE status IN ('pending', 'processing') LIMIT 50"
+    );
+    const withdrawals = result.rows;
     if (!withdrawals || withdrawals.length === 0) {
       return { success: true, checked: 0, updated: 0, failed: 0, results: [], message: 'No pending or processing withdrawals' };
     }
@@ -304,7 +332,10 @@ async function checkPendingWithdrawals() {
           continue;
         }
 
-        await supabase.from('withdrawals').update(updates).eq('id', w.id);
+        const setClauses = Object.keys(updates).map((k, i) => `${k} = $${i + 1}`).join(', ');
+        const values = Object.values(updates);
+        values.push(w.id);
+        await dbQuery(`UPDATE withdrawals SET ${setClauses} WHERE id = $${values.length}`, values);
         updatedCount++;
         item.new_status = updates.status || w.status;
         item.tx_hash = txHash || null;
@@ -406,15 +437,15 @@ app.post('/api/admin/logout', requireAdmin, (req, res) => {
 
 app.post('/api/admin/stats', requireAdmin, async (req, res) => {
   try {
-    const { count: totalUsers } = await supabase.from('users').select('id', { count: 'exact', head: true });
-    const { count: verifiedUsers } = await supabase.from('users').select('id', { count: 'exact', head: true }).eq('verified', true);
-    const { count: totalTasks } = await supabase.from('tasks').select('id', { count: 'exact', head: true });
-    const { count: totalWithdrawals } = await supabase.from('withdrawals').select('id', { count: 'exact', head: true });
+    const totalUsersResult = await dbQuery('SELECT COUNT(*)::int AS count FROM users');
+    const verifiedUsersResult = await dbQuery('SELECT COUNT(*)::int AS count FROM users WHERE verified = true');
+    const totalTasksResult = await dbQuery('SELECT COUNT(*)::int AS count FROM tasks');
+    const totalWithdrawalsResult = await dbQuery('SELECT COUNT(*)::int AS count FROM withdrawals');
     res.json({ success: true, data: {
-      totalUsers: totalUsers || 0,
-      verifiedUsers: verifiedUsers || 0,
-      totalTasks: totalTasks || 0,
-      totalWithdrawals: totalWithdrawals || 0
+      totalUsers: totalUsersResult.rows[0]?.count || 0,
+      verifiedUsers: verifiedUsersResult.rows[0]?.count || 0,
+      totalTasks: totalTasksResult.rows[0]?.count || 0,
+      totalWithdrawals: totalWithdrawalsResult.rows[0]?.count || 0
     }});
   } catch (e) { logError('/api/admin/stats', e); res.status(500).json({ success: false, error: e.message }); }
 });
@@ -429,13 +460,15 @@ app.post('/api/admin/users/search', requireAdmin, async (req, res) => {
     const cols = 'id, first_name, username, photo_url, gram_balance, kopra_balance, verified, total_referrals, verified_referrals, total_tasks_completed, referral_gram_earnings, state';
     let users = [];
     if (/^\d+$/.test(q)) {
-      const { data, error } = await supabase.from('users').select(cols).eq('id', parseInt(q)).limit(20);
-      if (error) throw error; users = data || [];
+      const result = await dbQuery(`SELECT ${cols} FROM users WHERE id = $1 LIMIT 20`, [parseInt(q)]);
+      users = result.rows || [];
     } else {
-      const term = q.replace('@', '');
-      const { data, error } = await supabase.from('users').select(cols)
-        .or(`first_name.ilike.%${term}%,username.ilike.%${term}%`).limit(20);
-      if (error) throw error; users = data || [];
+      const term = '%' + q.replace('@', '') + '%';
+      const result = await dbQuery(
+        `SELECT ${cols} FROM users WHERE first_name ILIKE $1 OR username ILIKE $1 LIMIT 20`,
+        [term]
+      );
+      users = result.rows || [];
     }
     users = users.map(u => ({
       ...u,
@@ -454,8 +487,7 @@ app.post('/api/admin/users/ban', requireAdmin, async (req, res) => {
   try {
     const { userId } = req.body;
     if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
-    const { error } = await supabase.from('users').update({ state: 'ban' }).eq('id', Number(userId));
-    if (error) throw error;
+    await dbQuery('UPDATE users SET state = $1 WHERE id = $2', ['ban', Number(userId)]);
     res.json({ success: true });
   } catch (e) { logError('/api/admin/users/ban', e); res.status(500).json({ success: false, error: e.message }); }
 });
@@ -464,8 +496,7 @@ app.post('/api/admin/users/unban', requireAdmin, async (req, res) => {
   try {
     const { userId } = req.body;
     if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
-    const { error } = await supabase.from('users').update({ state: 'active' }).eq('id', Number(userId));
-    if (error) throw error;
+    await dbQuery('UPDATE users SET state = $1 WHERE id = $2', ['active', Number(userId)]);
     res.json({ success: true });
   } catch (e) { logError('/api/admin/users/unban', e); res.status(500).json({ success: false, error: e.message }); }
 });
@@ -475,15 +506,14 @@ app.post('/api/admin/users/delete', requireAdmin, async (req, res) => {
     const { userId } = req.body;
     if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
     const id = Number(userId);
-    await supabase.from('user_completed_tasks').delete().eq('user_id', id);
-    await supabase.from('used_promo_codes').delete().eq('user_id', id);
-    await supabase.from('withdrawals').delete().eq('user_id', id);
-    await supabase.from('confirmed_memos').delete().eq('user_id', id);
-    await supabase.from('used_memos').delete().eq('user_id', id);
-    await supabase.from('tasks').delete().eq('owner', id);
-    await supabase.from('promo_codes').delete().eq('owner', id);
-    const { error } = await supabase.from('users').delete().eq('id', id);
-    if (error) throw error;
+    await dbQuery('DELETE FROM user_completed_tasks WHERE user_id = $1', [id]);
+    await dbQuery('DELETE FROM used_promo_codes WHERE user_id = $1', [id]);
+    await dbQuery('DELETE FROM withdrawals WHERE user_id = $1', [id]);
+    try { await dbQuery('DELETE FROM confirmed_memos WHERE user_id = $1', [id]); } catch {}
+    await dbQuery('DELETE FROM used_memos WHERE user_id = $1', [id]);
+    await dbQuery('DELETE FROM tasks WHERE owner = $1', [id]);
+    await dbQuery('DELETE FROM promo_codes WHERE owner = $1', [id]);
+    await dbQuery('DELETE FROM users WHERE id = $1', [id]);
     res.json({ success: true });
   } catch (e) { logError('/api/admin/users/delete', e); res.status(500).json({ success: false, error: e.message }); }
 });
@@ -494,16 +524,10 @@ app.post('/api/admin/balance/add', requireAdmin, async (req, res) => {
     if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
     if (!validateNumber(amount, 0.00001)) return res.status(400).json({ success: false, error: 'Invalid amount' });
     const id = Number(userId);
-    try {
-      const { error } = await supabase.rpc('increment_gram', { user_id: id, amount });
-      if (error) throw error;
-    } catch {
-      const { data: u, error: fe } = await supabase.from('users').select('gram_balance').eq('id', id).single();
-      if (fe || !u) return res.status(404).json({ success: false, error: 'User not found' });
-      const nb = parseFloat(((u.gram_balance || 0) + amount).toFixed(5));
-      const { error } = await supabase.from('users').update({ gram_balance: nb }).eq('id', id);
-      if (error) throw error;
-    }
+    await dbQuery(
+      'UPDATE users SET gram_balance = COALESCE(gram_balance, 0) + $1 WHERE id = $2',
+      [amount, id]
+    );
     res.json({ success: true });
   } catch (e) { logError('/api/admin/balance/add', e); res.status(500).json({ success: false, error: e.message }); }
 });
@@ -514,12 +538,12 @@ app.post('/api/admin/balance/deduct', requireAdmin, async (req, res) => {
     if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
     if (!validateNumber(amount, 0.00001)) return res.status(400).json({ success: false, error: 'Invalid amount' });
     const id = Number(userId);
-    const { data: u, error: fe } = await supabase.from('users').select('gram_balance').eq('id', id).single();
-    if (fe || !u) return res.status(404).json({ success: false, error: 'User not found' });
+    const uResult = await dbQuery('SELECT gram_balance FROM users WHERE id = $1 LIMIT 1', [id]);
+    const u = uResult.rows[0];
+    if (!u) return res.status(404).json({ success: false, error: 'User not found' });
     if ((u.gram_balance || 0) < amount) return res.status(400).json({ success: false, error: 'Insufficient balance' });
     const nb = parseFloat(((u.gram_balance || 0) - amount).toFixed(5));
-    const { error } = await supabase.from('users').update({ gram_balance: nb }).eq('id', id);
-    if (error) throw error;
+    await dbQuery('UPDATE users SET gram_balance = $1 WHERE id = $2', [nb, id]);
     res.json({ success: true });
   } catch (e) { logError('/api/admin/balance/deduct', e); res.status(500).json({ success: false, error: e.message }); }
 });
@@ -530,16 +554,10 @@ app.post('/api/admin/kopra/add', requireAdmin, async (req, res) => {
     if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
     if (!validateNumber(amount, 1)) return res.status(400).json({ success: false, error: 'Invalid amount' });
     const id = Number(userId);
-    try {
-      const { error } = await supabase.rpc('increment_kopra', { user_id: id, amount });
-      if (error) throw error;
-    } catch {
-      const { data: u, error: fe } = await supabase.from('users').select('kopra_balance').eq('id', id).single();
-      if (fe || !u) return res.status(404).json({ success: false, error: 'User not found' });
-      const nb = (u.kopra_balance || 0) + amount;
-      const { error } = await supabase.from('users').update({ kopra_balance: nb }).eq('id', id);
-      if (error) throw error;
-    }
+    await dbQuery(
+      'UPDATE users SET kopra_balance = COALESCE(kopra_balance, 0) + $1 WHERE id = $2',
+      [amount, id]
+    );
     res.json({ success: true });
   } catch (e) { logError('/api/admin/kopra/add', e); res.status(500).json({ success: false, error: e.message }); }
 });
@@ -550,12 +568,12 @@ app.post('/api/admin/kopra/deduct', requireAdmin, async (req, res) => {
     if (!validateUserId(userId)) return res.status(400).json({ success: false, error: 'Invalid user ID' });
     if (!validateNumber(amount, 1)) return res.status(400).json({ success: false, error: 'Invalid amount' });
     const id = Number(userId);
-    const { data: u, error: fe } = await supabase.from('users').select('kopra_balance').eq('id', id).single();
-    if (fe || !u) return res.status(404).json({ success: false, error: 'User not found' });
+    const uResult = await dbQuery('SELECT kopra_balance FROM users WHERE id = $1 LIMIT 1', [id]);
+    const u = uResult.rows[0];
+    if (!u) return res.status(404).json({ success: false, error: 'User not found' });
     if ((u.kopra_balance || 0) < amount) return res.status(400).json({ success: false, error: 'Insufficient KOPR balance' });
     const nb = (u.kopra_balance || 0) - amount;
-    const { error } = await supabase.from('users').update({ kopra_balance: nb }).eq('id', id);
-    if (error) throw error;
+    await dbQuery('UPDATE users SET kopra_balance = $1 WHERE id = $2', [nb, id]);
     res.json({ success: true });
   } catch (e) { logError('/api/admin/kopra/deduct', e); res.status(500).json({ success: false, error: e.message }); }
 });
@@ -571,36 +589,42 @@ app.post('/api/admin/tasks/create', requireAdmin, async (req, res) => {
     const cat = validCategories.includes(category) ? category : 'community';
 
     const taskId = 'task_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
-    const taskData = {
-      id: taskId,
-      name,
-      url,
-      category: cat,
-      reward: typeof reward === 'number' && reward >= 0 ? reward : 0.001,
-      reward_kopra: typeof reward_kopra === 'number' && reward_kopra >= 0 ? reward_kopra : 100,
-      total: total,
-      total_completed: 0,
-      status: 'active',
-      owner: 1891231976,
-      created_at: Date.now(),
-      verification: verification === true
-    };
-    const { data, error } = await supabase.from('tasks').insert([taskData]).select();
-    if (error) throw error;
-    res.json({ success: true, data: data[0] });
+    const insertResult = await dbQuery(
+      `INSERT INTO tasks (id, name, url, category, reward, reward_kopra, total, total_completed, status, owner, created_at, verification)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) RETURNING *`,
+      [
+        taskId,
+        name,
+        url,
+        cat,
+        typeof reward === 'number' && reward >= 0 ? reward : 0.001,
+        typeof reward_kopra === 'number' && reward_kopra >= 0 ? reward_kopra : 100,
+        total,
+        0,
+        'active',
+        1891231976,
+        Date.now(),
+        verification === true
+      ]
+    );
+    res.json({ success: true, data: insertResult.rows[0] });
   } catch (e) { logError('/api/admin/tasks/create', e, { body: req.body }); res.status(500).json({ success: false, error: e.message }); }
 });
 
 app.post('/api/admin/tasks/list', requireAdmin, async (req, res) => {
   try {
     const { taskId, status, category } = req.body;
-    let q = supabase.from('tasks').select('*');
-    if (category) q = q.eq('category', category);
-    if (taskId) q = q.eq('id', taskId);
-    if (status) q = q.eq('status', status);
-    const { data, error } = await q.order('created_at', { ascending: false }).limit(200);
-    if (error) throw error;
-    res.json({ success: true, data: data || [] });
+    let sql = 'SELECT * FROM tasks';
+    const conditions = [];
+    const params = [];
+    let idx = 1;
+    if (category) { conditions.push(`category = $${idx++}`); params.push(category); }
+    if (taskId) { conditions.push(`id = $${idx++}`); params.push(taskId); }
+    if (status) { conditions.push(`status = $${idx++}`); params.push(status); }
+    if (conditions.length > 0) sql += ' WHERE ' + conditions.join(' AND ');
+    sql += ' ORDER BY created_at DESC LIMIT 200';
+    const result = await dbQuery(sql, params);
+    res.json({ success: true, data: result.rows || [] });
   } catch (e) { logError('/api/admin/tasks/list', e); res.status(500).json({ success: false, error: e.message }); }
 });
 
@@ -608,8 +632,8 @@ app.post('/api/admin/tasks/delete', requireAdmin, async (req, res) => {
   try {
     const { taskId } = req.body;
     if (!taskId) return res.status(400).json({ success: false, error: 'Task ID required' });
-    await supabase.from('tasks').delete().eq('id', taskId);
-    await supabase.from('user_completed_tasks').delete().eq('task_id', taskId);
+    await dbQuery('DELETE FROM tasks WHERE id = $1', [taskId]);
+    await dbQuery('DELETE FROM user_completed_tasks WHERE task_id = $1', [taskId]);
     res.json({ success: true });
   } catch (e) { logError('/api/admin/tasks/delete', e); res.status(500).json({ success: false, error: e.message }); }
 });
@@ -618,31 +642,37 @@ app.post('/api/admin/promo/create', requireAdmin, async (req, res) => {
   try {
     const { code, reward, maxUses } = req.body;
     if (!code || !reward) return res.status(400).json({ success: false, error: 'Missing code or reward' });
-    const promoData = {
-      code: String(code).toUpperCase(),
-      reward: String(reward),
-      reward_amount: parseFloat(reward) || 0,
-      reward_type: 'gram',
-      max_uses: maxUses || 1000,
-      total_uses: 0,
-      status: 'active',
-      created_at: Date.now()
-    };
-    const { data, error } = await supabase.from('promo_codes').insert([promoData]).select();
-    if (error) throw error;
-    res.json({ success: true, data: data[0] });
+    const insertResult = await dbQuery(
+      `INSERT INTO promo_codes (code, reward, reward_amount, reward_type, max_uses, total_uses, status, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING *`,
+      [
+        String(code).toUpperCase(),
+        String(reward),
+        parseFloat(reward) || 0,
+        'gram',
+        maxUses || 1000,
+        0,
+        'active',
+        Date.now()
+      ]
+    );
+    res.json({ success: true, data: insertResult.rows[0] });
   } catch (e) { logError('/api/admin/promo/create', e); res.status(500).json({ success: false, error: e.message }); }
 });
 
 app.post('/api/admin/promo/list', requireAdmin, async (req, res) => {
   try {
     const { code, status } = req.body;
-    let q = supabase.from('promo_codes').select('*').order('created_at', { ascending: false }).limit(200);
-    if (code) q = q.ilike('code', `%${code}%`);
-    if (status) q = q.eq('status', status);
-    const { data, error } = await q;
-    if (error) throw error;
-    res.json({ success: true, data: data || [] });
+    let sql = 'SELECT * FROM promo_codes';
+    const conditions = [];
+    const params = [];
+    let idx = 1;
+    if (code) { conditions.push(`code ILIKE $${idx++}`); params.push(`%${code}%`); }
+    if (status) { conditions.push(`status = $${idx++}`); params.push(status); }
+    if (conditions.length > 0) sql += ' WHERE ' + conditions.join(' AND ');
+    sql += ' ORDER BY created_at DESC LIMIT 200';
+    const result = await dbQuery(sql, params);
+    res.json({ success: true, data: result.rows || [] });
   } catch (e) { logError('/api/admin/promo/list', e); res.status(500).json({ success: false, error: e.message }); }
 });
 
@@ -650,9 +680,8 @@ app.post('/api/admin/promo/delete', requireAdmin, async (req, res) => {
   try {
     const { code } = req.body;
     if (!code) return res.status(400).json({ success: false, error: 'Code required' });
-    await supabase.from('used_promo_codes').delete().eq('code', code);
-    const { error } = await supabase.from('promo_codes').delete().eq('code', code);
-    if (error) throw error;
+    await dbQuery('DELETE FROM used_promo_codes WHERE code = $1', [code]);
+    await dbQuery('DELETE FROM promo_codes WHERE code = $1', [code]);
     res.json({ success: true });
   } catch (e) { logError('/api/admin/promo/delete', e); res.status(500).json({ success: false, error: e.message }); }
 });
@@ -669,9 +698,11 @@ app.post('/api/admin/topusers/list', requireAdmin, async (req, res) => {
       total_tasks_completed: 'total_tasks_completed'
     };
     const col = valid[type] || 'gram_balance';
-    const { data, error } = await supabase.from('users').select('id, first_name, photo_url, ' + col).order(col, { ascending: false }).limit(lim);
-    if (error) throw error;
-    const out = (data || []).map(u => ({
+    const result = await dbQuery(
+      `SELECT id, first_name, photo_url, ${col} FROM users ORDER BY ${col} DESC NULLS LAST LIMIT $1`,
+      [lim]
+    );
+    const out = (result.rows || []).map(u => ({
       user_id: u.id,
       first_name: u.first_name || 'User',
       photo_url: u.photo_url || 'https://i.ibb.co/W4FRWY3z/c53854a65b5a.jpg',
@@ -686,12 +717,16 @@ app.post('/api/admin/topusers/list', requireAdmin, async (req, res) => {
 app.post('/api/admin/withdrawals/list', requireAdmin, async (req, res) => {
   try {
     const { status, userId } = req.body;
-    let q = supabase.from('withdrawals').select('*').order('timestamp', { ascending: true }).limit(200);
-    if (status) q = q.eq('status', status);
-    if (userId && validateUserId(userId)) q = q.eq('user_id', Number(userId));
-    const { data, error } = await q;
-    if (error) throw error;
-    res.json({ success: true, data: data || [] });
+    let sql = 'SELECT * FROM withdrawals';
+    const conditions = [];
+    const params = [];
+    let idx = 1;
+    if (status) { conditions.push(`status = $${idx++}`); params.push(status); }
+    if (userId && validateUserId(userId)) { conditions.push(`user_id = $${idx++}`); params.push(Number(userId)); }
+    if (conditions.length > 0) sql += ' WHERE ' + conditions.join(' AND ');
+    sql += ' ORDER BY timestamp ASC LIMIT 200';
+    const result = await dbQuery(sql, params);
+    res.json({ success: true, data: result.rows || [] });
   } catch (e) { logError('/api/admin/withdrawals/list', e); res.status(500).json({ success: false, error: e.message }); }
 });
 
@@ -701,19 +736,20 @@ app.post('/api/admin/withdrawals/pay', requireAdmin, async (req, res) => {
     if (!withdrawalId) return res.status(400).json({ success: false, error: 'Withdrawal ID required' });
     const id = Number(withdrawalId);
     console.log(`[withdrawals/pay] request for withdrawalId=${withdrawalId} (parsed=${id})`);
-    let query = await supabase.from('withdrawals').select('*').eq('id', id).maybeSingle();
-    if (!query.data) {
-      query = await supabase.from('withdrawals').select('*').eq('id', String(withdrawalId)).maybeSingle();
+    let result = await dbQuery('SELECT * FROM withdrawals WHERE id = $1 LIMIT 1', [id]);
+    let w = result.rows[0];
+    if (!w) {
+      result = await dbQuery('SELECT * FROM withdrawals WHERE id::text = $1 LIMIT 1', [String(withdrawalId)]);
+      w = result.rows[0];
     }
-    const w = query.data;
-    if (query.error || !w) {
-      console.error(`[withdrawals/pay] withdrawal NOT FOUND for id=${withdrawalId}`, query.error?.message);
+    if (!w) {
+      console.error(`[withdrawals/pay] withdrawal NOT FOUND for id=${withdrawalId}`);
       return res.status(404).json({ success: false, error: `Withdrawal not found (id=${withdrawalId})` });
     }
     if (w.status === 'completed') return res.status(400).json({ success: false, error: 'Already completed' });
-    const result = await processWithdrawalPayout(w);
-    if (result.ok) res.json({ success: true, trackId: result.trackId, status: result.status });
-    else res.status(400).json({ success: false, error: result.reason });
+    const payoutResult = await processWithdrawalPayout(w);
+    if (payoutResult.ok) res.json({ success: true, trackId: payoutResult.trackId, status: payoutResult.status });
+    else res.status(400).json({ success: false, error: payoutResult.reason });
   } catch (e) {
     logError('/api/admin/withdrawals/pay', e, { body: req.body });
     res.status(500).json({ success: false, error: e.message });
@@ -725,17 +761,18 @@ app.post('/api/admin/withdrawals/reject', requireAdmin, async (req, res) => {
     const { withdrawalId } = req.body;
     if (!withdrawalId) return res.status(400).json({ success: false, error: 'Withdrawal ID required' });
     const id = Number(withdrawalId);
-    let query = await supabase.from('withdrawals').select('*').eq('id', id).maybeSingle();
-    if (!query.data) {
-      query = await supabase.from('withdrawals').select('*').eq('id', String(withdrawalId)).maybeSingle();
+    let result = await dbQuery('SELECT * FROM withdrawals WHERE id = $1 LIMIT 1', [id]);
+    let w = result.rows[0];
+    if (!w) {
+      result = await dbQuery('SELECT * FROM withdrawals WHERE id::text = $1 LIMIT 1', [String(withdrawalId)]);
+      w = result.rows[0];
     }
-    const w = query.data;
-    if (query.error || !w) {
-      console.error(`[withdrawals/reject] withdrawal NOT FOUND id=${withdrawalId}`, query.error?.message);
+    if (!w) {
+      console.error(`[withdrawals/reject] withdrawal NOT FOUND id=${withdrawalId}`);
       return res.status(404).json({ success: false, error: 'Withdrawal not found' });
     }
     if (w.status === 'completed') return res.status(400).json({ success: false, error: 'Cannot reject a completed withdrawal' });
-    await supabase.from('withdrawals').update({ status: 'failed' }).eq('id', w.id);
+    await dbQuery('UPDATE withdrawals SET status = $1 WHERE id = $2', ['failed', w.id]);
     res.json({ success: true });
   } catch (e) { logError('/api/admin/withdrawals/reject', e); res.status(500).json({ success: false, error: e.message }); }
 });
@@ -745,16 +782,17 @@ app.post('/api/admin/withdrawals/delete', requireAdmin, async (req, res) => {
     const { withdrawalId } = req.body;
     if (!withdrawalId) return res.status(400).json({ success: false, error: 'Withdrawal ID required' });
     const id = Number(withdrawalId);
-    let query = await supabase.from('withdrawals').select('id').eq('id', id).maybeSingle();
-    if (!query.data) {
-      query = await supabase.from('withdrawals').select('id').eq('id', String(withdrawalId)).maybeSingle();
+    let result = await dbQuery('SELECT id FROM withdrawals WHERE id = $1 LIMIT 1', [id]);
+    let w = result.rows[0];
+    if (!w) {
+      result = await dbQuery('SELECT id FROM withdrawals WHERE id::text = $1 LIMIT 1', [String(withdrawalId)]);
+      w = result.rows[0];
     }
-    if (query.error || !query.data) {
-      console.error(`[withdrawals/delete] withdrawal NOT FOUND id=${withdrawalId}`, query.error?.message);
+    if (!w) {
+      console.error(`[withdrawals/delete] withdrawal NOT FOUND id=${withdrawalId}`);
       return res.status(404).json({ success: false, error: 'Withdrawal not found' });
     }
-    const { error } = await supabase.from('withdrawals').delete().eq('id', query.data.id);
-    if (error) throw error;
+    await dbQuery('DELETE FROM withdrawals WHERE id = $1', [w.id]);
     console.log(`[withdrawals/delete] withdrawal ${withdrawalId} deleted`);
     res.json({ success: true });
   } catch (e) { logError('/api/admin/withdrawals/delete', e); res.status(500).json({ success: false, error: e.message }); }
@@ -764,8 +802,8 @@ app.post('/api/admin/withdrawals/pay-all', requireAdmin, async (req, res) => {
   try {
     const { status } = req.body;
     const target = ['pending', 'failed'].includes(status) ? status : 'pending';
-    const { data: list, error } = await supabase.from('withdrawals').select('*').eq('status', target).limit(200);
-    if (error) throw error;
+    const result = await dbQuery('SELECT * FROM withdrawals WHERE status = $1 LIMIT 200', [target]);
+    const list = result.rows;
     if (!list || !list.length) {
       return res.json({ success: true, processed: 0, success_count: 0, failed_count: 0, results: [] });
     }
@@ -784,19 +822,25 @@ app.post('/api/admin/withdrawals/pay-all', requireAdmin, async (req, res) => {
 async function getBroadcastRecipients(target) {
   const all = [];
   const pageSize = 1000;
-  let from = 0;
+  let offset = 0;
   while (true) {
-    let q = supabase.from('users').select('id, state, verified').range(from, from + pageSize - 1);
-    if (target === 'verified') q = q.eq('verified', true);
-    else if (target === 'unverified') q = q.eq('verified', false);
-    else if (target === 'banned') q = q.eq('state', 'ban');
-    else if (target === 'active') q = q.eq('state', 'active');
-    const { data, error } = await q;
-    if (error) throw error;
+    let sql = 'SELECT id, state, verified FROM users';
+    const conditions = [];
+    const params = [];
+    let idx = 1;
+    if (target === 'verified') conditions.push(`verified = true`);
+    else if (target === 'unverified') conditions.push(`verified = false`);
+    else if (target === 'banned') { conditions.push(`state = $${idx++}`); params.push('ban'); }
+    else if (target === 'active') { conditions.push(`state = $${idx++}`); params.push('active'); }
+    if (conditions.length > 0) sql += ' WHERE ' + conditions.join(' AND ');
+    sql += ` LIMIT $${idx++} OFFSET $${idx++}`;
+    params.push(pageSize, offset);
+    const result = await dbQuery(sql, params);
+    const data = result.rows;
     if (!data || data.length === 0) break;
     all.push(...data);
     if (data.length < pageSize) break;
-    from += pageSize;
+    offset += pageSize;
   }
   return all;
 }
@@ -875,25 +919,16 @@ app.post('/api/admin/create-promo', requireAdmin, async (req, res) => {
       return res.status(400).json({ success: false, error: 'Invalid max uses' });
     }
     const upper = code.toUpperCase();
-    const { data: existing } = await supabase
-      .from('promo_codes')
-      .select('code')
-      .eq('code', upper)
-      .maybeSingle();
-    if (existing) {
+    const existingResult = await dbQuery('SELECT code FROM promo_codes WHERE code = $1 LIMIT 1', [upper]);
+    if (existingResult.rows.length > 0) {
       return res.status(400).json({ success: false, error: 'Code already exists' });
     }
-    const { data: newCode, error } = await supabase.from('promo_codes').insert([{
-      code: upper,
-      status: 'active',
-      total_uses: 0,
-      max_uses: parsedMax,
-      owner: owner ? Number(owner) : 0,
-      reward: reward,
-      created_at: getCurrentTime()
-    }]).select().single();
-    if (error) throw error;
-    res.json({ success: true, promo: newCode });
+    const insertResult = await dbQuery(
+      `INSERT INTO promo_codes (code, status, total_uses, max_uses, owner, reward, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *`,
+      [upper, 'active', 0, parsedMax, owner ? Number(owner) : 0, reward, getCurrentTime()]
+    );
+    res.json({ success: true, promo: insertResult.rows[0] });
   } catch (e) {
     console.error('create-promo error:', e);
     res.status(500).json({ success: false, error: e.message });
