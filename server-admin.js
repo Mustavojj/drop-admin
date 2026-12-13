@@ -82,6 +82,18 @@ function esc(s) {
     .replace(/'/g, '&#39;');
 }
 
+function safeFloat(v, decimals = 5) {
+  const n = parseFloat(v);
+  if (isNaN(n)) return 0;
+  return parseFloat(n.toFixed(decimals));
+}
+
+function safeInt(v) {
+  const n = parseInt(v);
+  if (isNaN(n)) return 0;
+  return n;
+}
+
 function createSession(ip) {
   const token = crypto.randomBytes(32).toString('hex');
   const expiresAt = Date.now() + SESSION_TTL_MS;
@@ -233,7 +245,7 @@ async function processWithdrawalPayout(w) {
       console.error(`[payout] invalid wallet for withdrawal ${w.id}:`, w.wallet);
       return { ok: false, reason: 'invalid wallet' };
     }
-    const amount = parseFloat(w.gram_amount);
+    const amount = safeFloat(w.gram_amount, 5);
     if (!amount || amount <= 0) {
       await dbQuery('UPDATE withdrawals SET status = $1 WHERE id = $2', ['failed', w.id]);
       console.error(`[payout] invalid amount for withdrawal ${w.id}:`, w.gram_amount);
@@ -260,13 +272,13 @@ async function processWithdrawalPayout(w) {
       [newStatus === 'processing' ? 'processing' : 'completed', trackId, txHash, w.id]
     );
 
-    const net = Number(w.gram_amount || w.amount || 0);
+    const net = safeFloat(w.gram_amount || w.amount, 5);
     const displayName = await getUserDisplayName(userId);
     const channelLines = [
       '🆕 <b>New Withdrawal Request!</b>',
       '',
       `<b>- User:</b> ${esc(displayName)}`,
-      `<b>- Amount: ${net.toFixed(4)} GRAM</b>`,
+      `<b>- Amount: ${safeFloat(net, 4).toFixed(4)} GRAM</b>`,
       `<b>- Network: TONCOIN</b>`,
       `<b>- Status: ${newStatus === 'processing' ? 'Processing' : 'Confirmed'}</b>`,
       '',
@@ -341,16 +353,16 @@ async function checkPendingWithdrawals() {
         item.tx_hash = txHash || null;
         console.log(`[checkPendingWithdrawals] #${w.id} → ${item.new_status}`);
 
-        const amountTotal = Number(w.amount || 0);
-        const fee = Number(w.fees || 0);
-        const net = Number(w.gram_amount || Math.max(0, amountTotal - fee));
+        const amountTotal = safeFloat(w.amount, 5);
+        const fee = safeFloat(w.fees, 5);
+        const net = safeFloat(w.gram_amount || Math.max(0, amountTotal - fee), 5);
 
         if (isSuccess) {
           const finalHash = updates.tx_hash || txHash || w.tx_hash || null;
           const userLines = [
             '✅ <b>Your Withdrawal Approved!</b>',
             '',
-            `<b>- Amount: ${net.toFixed(4)} GRAM</b>`,
+            `<b>- Amount: ${safeFloat(net, 4).toFixed(4)} GRAM</b>`,
             `<b>- Network: TONCOIN</b>`,
             `<b>- Status: Confirmed</b>`,
             '',
@@ -367,7 +379,7 @@ async function checkPendingWithdrawals() {
             '🆕 <b>New Withdrawal Request!</b>',
             '',
             `<b>- User:</b> ${esc(displayName)}`,
-            `<b>- Amount: ${net.toFixed(4)} GRAM</b>`,
+            `<b>- Amount: ${safeFloat(net, 4).toFixed(4)} GRAM</b>`,
             `<b>- Network: TONCOIN</b>`,
             '<b>- Status: Confirmed</b>',
             '',
@@ -472,12 +484,12 @@ app.post('/api/admin/users/search', requireAdmin, async (req, res) => {
     }
     users = users.map(u => ({
       ...u,
-      gram_balance: parseFloat((u.gram_balance || 0).toFixed(5)),
-      kopra_balance: u.kopra_balance || 0,
-      referral_gram_earnings: parseFloat((u.referral_gram_earnings || 0).toFixed(5)),
-      total_tasks_completed: u.total_tasks_completed || 0,
-      total_referrals: u.total_referrals || 0,
-      verified_referrals: u.verified_referrals || 0
+      gram_balance: safeFloat(u.gram_balance, 5),
+      kopra_balance: safeFloat(u.kopra_balance, 2),
+      referral_gram_earnings: safeFloat(u.referral_gram_earnings, 5),
+      total_tasks_completed: safeInt(u.total_tasks_completed),
+      total_referrals: safeInt(u.total_referrals),
+      verified_referrals: safeInt(u.verified_referrals)
     }));
     res.json({ success: true, data: users });
   } catch (e) { logError('/api/admin/users/search', e, { query: req.body?.query }); res.status(500).json({ success: false, error: e.message }); }
@@ -541,8 +553,9 @@ app.post('/api/admin/balance/deduct', requireAdmin, async (req, res) => {
     const uResult = await dbQuery('SELECT gram_balance FROM users WHERE id = $1 LIMIT 1', [id]);
     const u = uResult.rows[0];
     if (!u) return res.status(404).json({ success: false, error: 'User not found' });
-    if ((u.gram_balance || 0) < amount) return res.status(400).json({ success: false, error: 'Insufficient balance' });
-    const nb = parseFloat(((u.gram_balance || 0) - amount).toFixed(5));
+    const currentGram = safeFloat(u.gram_balance, 5);
+    if (currentGram < amount) return res.status(400).json({ success: false, error: 'Insufficient balance' });
+    const nb = safeFloat(currentGram - amount, 5);
     await dbQuery('UPDATE users SET gram_balance = $1 WHERE id = $2', [nb, id]);
     res.json({ success: true });
   } catch (e) { logError('/api/admin/balance/deduct', e); res.status(500).json({ success: false, error: e.message }); }
@@ -571,8 +584,9 @@ app.post('/api/admin/kopra/deduct', requireAdmin, async (req, res) => {
     const uResult = await dbQuery('SELECT kopra_balance FROM users WHERE id = $1 LIMIT 1', [id]);
     const u = uResult.rows[0];
     if (!u) return res.status(404).json({ success: false, error: 'User not found' });
-    if ((u.kopra_balance || 0) < amount) return res.status(400).json({ success: false, error: 'Insufficient KOPR balance' });
-    const nb = (u.kopra_balance || 0) - amount;
+    const currentKopra = safeFloat(u.kopra_balance, 2);
+    if (currentKopra < amount) return res.status(400).json({ success: false, error: 'Insufficient KOPR balance' });
+    const nb = safeFloat(currentKopra - amount, 2);
     await dbQuery('UPDATE users SET kopra_balance = $1 WHERE id = $2', [nb, id]);
     res.json({ success: true });
   } catch (e) { logError('/api/admin/kopra/deduct', e); res.status(500).json({ success: false, error: e.message }); }
@@ -706,9 +720,9 @@ app.post('/api/admin/topusers/list', requireAdmin, async (req, res) => {
       user_id: u.id,
       first_name: u.first_name || 'User',
       photo_url: u.photo_url || 'https://i.ibb.co/W4FRWY3z/c53854a65b5a.jpg',
-      value: type === 'gram_balance' ? parseFloat((u.gram_balance || 0).toFixed(5))
-        : type === 'kopra_balance' ? (u.kopra_balance || 0)
-        : (u[col] || 0)
+      value: type === 'gram_balance' ? safeFloat(u.gram_balance, 5)
+        : type === 'kopra_balance' ? safeFloat(u.kopra_balance, 2)
+        : safeInt(u[col])
     }));
     res.json({ success: true, data: out });
   } catch (e) { logError('/api/admin/topusers/list', e); res.status(500).json({ success: false, error: e.message }); }
