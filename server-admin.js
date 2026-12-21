@@ -245,21 +245,19 @@ async function processWithdrawalPayout(w) {
       console.error(`[payout] invalid wallet for withdrawal ${w.id}:`, w.wallet);
       return { ok: false, reason: 'invalid wallet' };
     }
-    const amountTotal = safeFloat(w.amount, 5);
-    const fee = safeFloat(w.fees, 5);
-    const net = safeFloat(w.gram_amount || Math.max(0, amountTotal - fee), 5);
-    if (!net || net <= 0) {
+    const amount = safeFloat(w.gram_amount, 5);
+    if (!amount || amount <= 0) {
       await dbQuery('UPDATE withdrawals SET status = $1 WHERE id = $2', ['failed', w.id]);
-      console.error(`[payout] invalid net amount for withdrawal ${w.id}:`, w.gram_amount, w.amount, w.fees);
+      console.error(`[payout] invalid amount for withdrawal ${w.id}:`, w.gram_amount);
       return { ok: false, reason: 'invalid amount' };
     }
     const oxa = getOxaPay();
     const payout = await oxa.createPayout({
       toAddress: w.wallet,
-      amount: net,
+      amount,
       currency: 'GRAM',
       network: 'TON',
-      description: `KOP payout #${w.id} for user ${userId} (net ${net} GRAM, fee ${fee} GRAM)`
+      description: `KOP payout #${w.id} for user ${userId}`
     });
     if (!payout.success) {
       await dbQuery('UPDATE withdrawals SET status = $1 WHERE id = $2', ['failed', w.id]);
@@ -274,6 +272,7 @@ async function processWithdrawalPayout(w) {
       [newStatus === 'processing' ? 'processing' : 'completed', trackId, txHash, w.id]
     );
 
+    const net = safeFloat(w.gram_amount || w.amount, 5);
     const displayName = await getUserDisplayName(userId);
     const channelLines = [
       '🆕 <b>New Withdrawal Request!</b>',
@@ -286,7 +285,7 @@ async function processWithdrawalPayout(w) {
       '🚀 <b>Keep working to earn more</b>'
     ];
     
-    return { ok: true, trackId, txHash, status: newStatus, net };
+    return { ok: true, trackId, txHash, status: newStatus };
   } catch (e) {
     console.error(`[payout] exception for withdrawal ${w.id}:`, e.message, e.stack);
     await dbQuery('UPDATE withdrawals SET status = $1 WHERE id = $2', ['failed', w.id]);
