@@ -232,8 +232,12 @@ async function getUserDisplayName(userId) {
 }
 
 function buildExplorerMarkup(txHash) {
-  if (!txHash) return null;
-  return { inline_keyboard: [[{ text: '🔎 View on explorer', url: `https://tonscan.org/tx/${txHash}` }]] };
+  const rows = [];
+  if (txHash) {
+    rows.push([{ text: 'View on explorer', url: `https://tonscan.org/tx/${txHash}` }]);
+  }
+  rows.push([{ text: 'Open KOP Miner', url: 'https://t.me/KOP333BOT/app' }]);
+  return { inline_keyboard: rows };
 }
 
 async function processWithdrawalPayout(w) {
@@ -362,11 +366,11 @@ async function checkPendingWithdrawals() {
           const userLines = [
             '✅ <b>Your Withdrawal Approved!</b>',
             '',
-            `<b>- Amount: ${safeFloat(net, 4).toFixed(4)} GRAM</b>`,
-            `<b>- Network: TONCOIN</b>`,
-            `<b>- Status: Confirmed</b>`,
+            `<b>-> Amount: ${safeFloat(net, 4).toFixed(4)} GRAM</b>`,
+            `<b>-> Network: TONCOIN</b>`,
+            `<b>-> Status: Confirmed</b>`,
             '',
-            '🚀 <b>Keep working to earn more!</b>'
+            '👀 <b>Keep working to earn more!</b>'
           ];
           const userMarkup = buildExplorerMarkup(finalHash);
           await sendTelegramMessage(w.user_id, userLines.join('\n'), {
@@ -376,14 +380,14 @@ async function checkPendingWithdrawals() {
 
           const displayName = await getUserDisplayName(w.user_id);
           const channelLines = [
-            '🆕 <b>New Withdrawal Request!</b>',
+            '★ <b>New Withdrawal Request!</b>',
             '',
-            `<b>- User:</b> ${esc(displayName)}`,
-            `<b>- Amount: ${safeFloat(net, 4).toFixed(4)} GRAM</b>`,
-            `<b>- Network: TONCOIN</b>`,
-            '<b>- Status: Confirmed</b>',
+            `<b>-> User:</b> ${esc(displayName)}`,
+            `<b>-> Amount: ${safeFloat(net, 4).toFixed(4)} GRAM</b>`,
+            `<b>-> Network: TONCOIN</b>`,
+            '<b>-> Status: Confirmed</b>',
             '',
-            '🚀 <b>Keep working to earn more</b>'
+            '✦ <b>Keep working to earn $KOP</b>'
           ];
           await sendPayoutsChannelMessage(channelLines.join('\n'), buildExplorerMarkup(finalHash));
         } else if (isFail) {
