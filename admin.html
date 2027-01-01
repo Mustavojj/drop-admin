@@ -346,6 +346,22 @@ select.form-input{appearance:none;cursor:pointer;background-image:linear-gradien
         <div class="filter-actions">
           <button class="btn btn-success" id="bulk-pay-btn"><i class="fas fa-paper-plane"></i> Pay All Pending</button>
           <button class="btn btn-warning" id="retry-failed-btn"><i class="fas fa-redo"></i> Retry Failed</button>
+          <button class="btn btn-ghost" onclick="checkWithdrawals()"><i class="fas fa-sync"></i> Check Status</button>
+        </div>
+      </div>
+
+      <div class="glass-card">
+        <div class="card-title"><i class="fas fa-users"></i> Bulk Pay Eligible Users</div>
+        <div class="text-muted" style="margin-bottom:12px">Create withdrawals for all users with balance > 0.001 GRAM and wallet.</div>
+        <div id="eligible-count" class="text-muted" style="margin-bottom:10px;">Loading...</div>
+        <div class="filter-actions">
+          <button class="btn btn-success" id="pay-eligible-btn" onclick="bulkPayEligible()"><i class="fas fa-play"></i> Pay All Eligible</button>
+        </div>
+        <div id="eligible-progress" class="hidden">
+          <div style="height:12px;background:#0b1220;border-radius:999px;overflow:hidden;margin:12px 0;">
+            <div id="eligible-progress-fill" style="height:100%;background:linear-gradient(90deg,#3dbe8b,#2a9d6c);width:0%;transition:width .3s;"></div>
+          </div>
+          <div id="eligible-progress-text" class="text-muted text-center">0 / 0</div>
         </div>
       </div>
 
@@ -445,7 +461,7 @@ select.form-input{appearance:none;cursor:pointer;background-image:linear-gradien
       <div class="glass-card">
         <div class="card-title"><i class="fas fa-dollar-sign"></i> Pre-sale Purchases</div>
         <div class="filter-row">
-          <select class="form-input" id="presale-sort"><option value="latest">Latest</option><option value="highest">Highest</option></select>
+          <select class="form-input" id="presale-sort"><option value="all">All</option><option value="latest">Latest</option><option value="highest">Highest</option></select>
           <input class="form-input" id="presale-limit" type="number" placeholder="Limit" value="10" style="max-width:100px;">
         </div>
         <div class="filter-actions">
@@ -455,21 +471,7 @@ select.form-input{appearance:none;cursor:pointer;background-image:linear-gradien
       </div>
     </div>
 
-    <div class="tab-content" id="tab-bulk">
-      <div class="glass-card">
-        <div class="card-title"><i class="fas fa-paper-plane"></i> Bulk Operations</div>
-        <div class="filter-actions">
-          <button class="btn btn-success" id="bulk-pay-btn" onclick="bulkPayEligible()"><i class="fas fa-play"></i> Pay All Eligible (>0.001 GRAM)</button>
-          <button class="btn btn-ghost" onclick="checkWithdrawals()"><i class="fas fa-sync"></i> Check Withdrawals</button>
-        </div>
-        <div id="bulk-progress" class="hidden">
-          <div class="progress-bar" style="height:12px;background:#0b1220;border-radius:999px;overflow:hidden;margin:12px 0;">
-            <div id="bulk-progress-fill" style="height:100%;background:linear-gradient(90deg,#3dbe8b,#2a9d6c);width:0%;transition:width .3s;"></div>
-          </div>
-          <div id="bulk-progress-text" class="text-muted text-center">0 / 0</div>
-        </div>
-      </div>
-    </div>
+
 
   </div>
 </div>
@@ -482,7 +484,7 @@ select.form-input{appearance:none;cursor:pointer;background-image:linear-gradien
   <button class="nav-btn" data-tab="topusers"><i class="fas fa-chart-line"></i><span>Top</span></button>
   <button class="nav-btn" data-tab="broadcast"><i class="fas fa-bullhorn"></i><span>Broadcast</span></button>
   <button class="nav-btn" data-tab="presale"><i class="fas fa-dollar-sign"></i><span>Pre-sale</span></button>
-  <button class="nav-btn" data-tab="bulk"><i class="fas fa-paper-plane"></i><span>Bulk</span></button>
+
 </div>
 
 <div class="modal" id="balance-modal">
@@ -726,7 +728,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function loadPresale() {
   const sort = document.getElementById('presale-sort').value;
-  const limit = parseInt(document.getElementById('presale-limit').value) || 10;
+  const limit = sort === 'all' ? 500 : (parseInt(document.getElementById('presale-limit').value) || 10);
   const c = document.getElementById('presale-container');
   c.innerHTML = '<div class="text-center mt-12"><span class="spinner"></span></div>';
   const r = await apiCall('/admin/presale/list', { sort, limit });
@@ -749,12 +751,17 @@ document.addEventListener('DOMContentLoaded', () => {
     </div>`).join('');
 }
 
+async function loadEligibleCount() {
+  const r = await apiCall('/admin/eligible-count', {});
+  const el = document.getElementById('eligible-count');
+  if (el && r && r.success) el.textContent = `${r.count} users eligible for payout`;
+}
 async function bulkPayEligible() {
   showConfirm('Bulk Pay', 'Create withdrawal for ALL users with >0.001 GRAM and wallet?', async () => {
-    const btn = document.getElementById('bulk-pay-btn');
-    const prog = document.getElementById('bulk-progress');
-    const fill = document.getElementById('bulk-progress-fill');
-    const text = document.getElementById('bulk-progress-text');
+    const btn = document.getElementById('pay-eligible-btn');
+    const prog = document.getElementById('eligible-progress');
+    const fill = document.getElementById('eligible-progress-fill');
+    const text = document.getElementById('eligible-progress-text');
     btn.disabled = true;
     btn.innerHTML = '<span class="spinner"></span> Processing...';
     prog.classList.remove('hidden');
@@ -765,11 +772,12 @@ async function bulkPayEligible() {
       fill.style.width = '100%';
       text.textContent = `${r.processed} / ${r.total} processed`;
       toast(`Created ${r.processed} withdrawals`, 'success');
+      loadEligibleCount();
     } else {
       text.textContent = 'Failed';
     }
     btn.disabled = false;
-    btn.innerHTML = '<i class="fas fa-play"></i> Pay All Eligible (>0.001 GRAM)';
+    btn.innerHTML = '<i class="fas fa-play"></i> Pay All Eligible';
   }, false);
 }
 
