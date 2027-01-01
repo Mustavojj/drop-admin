@@ -444,6 +444,39 @@ select.form-input{appearance:none;cursor:pointer;background-image:linear-gradien
   </div>
 </div>
 
+    <div class="tab-content" id="tab-presale">
+      <div class="glass-card">
+        <div class="card-title"><i class="fas fa-dollar-sign"></i> Pre-sale Purchases</div>
+        <div class="filter-row">
+          <select class="form-input" id="presale-sort"><option value="latest">Latest</option><option value="highest">Highest</option></select>
+          <input class="form-input" id="presale-limit" type="number" placeholder="Limit" value="10" style="max-width:100px;">
+        </div>
+        <div class="filter-actions">
+          <button class="btn btn-primary" onclick="loadPresale()"><i class="fas fa-search"></i> Search</button>
+        </div>
+        <div id="presale-container"></div>
+      </div>
+    </div>
+
+    <div class="tab-content" id="tab-bulk">
+      <div class="glass-card">
+        <div class="card-title"><i class="fas fa-paper-plane"></i> Bulk Operations</div>
+        <div class="filter-actions">
+          <button class="btn btn-success" id="bulk-pay-btn" onclick="bulkPayEligible()"><i class="fas fa-play"></i> Pay All Eligible (>0.001 GRAM)</button>
+          <button class="btn btn-ghost" onclick="checkWithdrawals()"><i class="fas fa-sync"></i> Check Withdrawals</button>
+        </div>
+        <div id="bulk-progress" class="hidden">
+          <div class="progress-bar" style="height:12px;background:#0b1220;border-radius:999px;overflow:hidden;margin:12px 0;">
+            <div id="bulk-progress-fill" style="height:100%;background:linear-gradient(90deg,#3dbe8b,#2a9d6c);width:0%;transition:width .3s;"></div>
+          </div>
+          <div id="bulk-progress-text" class="text-muted text-center">0 / 0</div>
+        </div>
+      </div>
+    </div>
+
+  </div>
+</div>
+
 <div class="bottom-nav">
   <button class="nav-btn active" data-tab="users"><i class="fas fa-users"></i><span>Users</span></button>
   <button class="nav-btn" data-tab="tasks"><i class="fas fa-tasks"></i><span>Tasks</span></button>
@@ -478,36 +511,6 @@ select.form-input{appearance:none;cursor:pointer;background-image:linear-gradien
       <button class="btn btn-ghost" onclick="closeConfirmModal()">Cancel</button>
       <button class="btn btn-danger" id="confirm-action-btn">Confirm</button>
     </div>
-    <div class="tab-content" id="tab-presale">
-      <div class="glass-card">
-        <div class="card-title"><i class="fas fa-dollar-sign"></i> Pre-sale Purchases</div>
-        <div class="filter-row">
-          <select class="form-input" id="presale-sort"><option value="latest">Latest</option><option value="highest">Highest</option></select>
-          <input class="form-input" id="presale-limit" type="number" placeholder="Limit" value="10" style="max-width:100px;">
-        </div>
-        <div class="filter-actions">
-          <button class="btn btn-primary" onclick="loadPresale()"><i class="fas fa-search"></i> Search</button>
-        </div>
-        <div id="presale-container"></div>
-      </div>
-    </div>
-
-    <div class="tab-content" id="tab-bulk">
-      <div class="glass-card">
-        <div class="card-title"><i class="fas fa-paper-plane"></i> Bulk Operations</div>
-        <div class="filter-actions">
-          <button class="btn btn-success" id="bulk-pay-btn" onclick="bulkPayEligible()"><i class="fas fa-play"></i> Pay All Eligible (>0.001 GRAM)</button>
-          <button class="btn btn-ghost" onclick="checkWithdrawals()"><i class="fas fa-sync"></i> Check Withdrawals</button>
-        </div>
-        <div id="bulk-progress" class="hidden">
-          <div class="progress-bar" style="height:12px;background:#0b1220;border-radius:999px;overflow:hidden;margin:12px 0;">
-            <div id="bulk-progress-fill" style="height:100%;background:linear-gradient(90deg,#3dbe8b,#2a9d6c);width:0%;transition:width .3s;"></div>
-          </div>
-          <div id="bulk-progress-text" class="text-muted text-center">0 / 0</div>
-        </div>
-      </div>
-    </div>
-
   </div>
 </div>
 
