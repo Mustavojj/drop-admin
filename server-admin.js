@@ -965,7 +965,7 @@ app.post('/api/admin/presale/list', requireAdmin, async (req, res) => {
     const lim = Math.min(parseInt(limit) || 10, 500);
     const order = sort === 'highest' ? 'amount_kop DESC' : 'created_at DESC';
     const result = await dbQuery(
-      `SELECT p.*, u.first_name, u.username FROM presale_purchases p LEFT JOIN users u ON p.user_id = u.id ORDER BY ${order} LIMIT $1`,
+      `SELECT p.*, u.first_name, u.username FROM presale_purchases p LEFT JOIN users u ON p.user_id::bigint = u.id ORDER BY ${order} LIMIT $1`,
       [lim]
     );
     res.json({ success: true, data: result.rows || [] });
