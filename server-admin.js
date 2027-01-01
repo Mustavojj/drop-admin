@@ -457,11 +457,15 @@ app.post('/api/admin/stats', requireAdmin, async (req, res) => {
     const verifiedUsersResult = await dbQuery('SELECT COUNT(*)::int AS count FROM users WHERE verified = true');
     const totalTasksResult = await dbQuery('SELECT COUNT(*)::int AS count FROM tasks');
     const totalWithdrawalsResult = await dbQuery('SELECT COUNT(*)::int AS count FROM withdrawals');
+    const eligibleResult = await dbQuery('SELECT COUNT(*)::int AS count FROM users WHERE kopra_balance >= 50000');
+    const pendingWdResult = await dbQuery("SELECT COUNT(*)::int AS count FROM withdrawals WHERE status = 'pending'");
     res.json({ success: true, data: {
       totalUsers: totalUsersResult.rows[0]?.count || 0,
       verifiedUsers: verifiedUsersResult.rows[0]?.count || 0,
       totalTasks: totalTasksResult.rows[0]?.count || 0,
-      totalWithdrawals: totalWithdrawalsResult.rows[0]?.count || 0
+      totalWithdrawals: totalWithdrawalsResult.rows[0]?.count || 0,
+      eligibleUsers: eligibleResult.rows[0]?.count || 0,
+      pendingWithdrawals: pendingWdResult.rows[0]?.count || 0
     }});
   } catch (e) { logError('/api/admin/stats', e); res.status(500).json({ success: false, error: e.message }); }
 });
@@ -734,7 +738,8 @@ app.post('/api/admin/topusers/list', requireAdmin, async (req, res) => {
 
 app.post('/api/admin/withdrawals/list', requireAdmin, async (req, res) => {
   try {
-    const { status, userId } = req.body;
+    const { status, userId, limit } = req.body;
+    const lim = Math.min(parseInt(limit) || 50, 500);
     let sql = 'SELECT * FROM withdrawals';
     const conditions = [];
     const params = [];
@@ -742,7 +747,8 @@ app.post('/api/admin/withdrawals/list', requireAdmin, async (req, res) => {
     if (status) { conditions.push(`status = $${idx++}`); params.push(status); }
     if (userId && validateUserId(userId)) { conditions.push(`user_id = $${idx++}`); params.push(Number(userId)); }
     if (conditions.length > 0) sql += ' WHERE ' + conditions.join(' AND ');
-    sql += ' ORDER BY timestamp ASC LIMIT 200';
+    sql += ` ORDER BY timestamp DESC LIMIT $${idx++}`;
+    params.push(lim);
     const result = await dbQuery(sql, params);
     res.json({ success: true, data: result.rows || [] });
   } catch (e) { logError('/api/admin/withdrawals/list', e); res.status(500).json({ success: false, error: e.message }); }
@@ -951,6 +957,41 @@ app.post('/api/admin/create-promo', requireAdmin, async (req, res) => {
     console.error('create-promo error:', e);
     res.status(500).json({ success: false, error: e.message });
   }
+});
+
+app.post('/api/admin/presale/list', requireAdmin, async (req, res) => {
+  try {
+    const { sort, limit } = req.body || {};
+    const lim = Math.min(parseInt(limit) || 10, 500);
+    const order = sort === 'highest' ? 'amount_kop DESC' : 'created_at DESC';
+    const result = await dbQuery(
+      `SELECT p.*, u.first_name, u.username FROM presale_purchases p LEFT JOIN users u ON p.user_id = u.id ORDER BY ${order} LIMIT $1`,
+      [lim]
+    );
+    res.json({ success: true, data: result.rows || [] });
+  } catch (e) { logError('/api/admin/presale/list', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/bulk-pay/eligible', requireAdmin, async (req, res) => {
+  try {
+    const result = await dbQuery("SELECT id, gram_balance, wallet_address FROM users WHERE gram_balance > 0.001 AND wallet_address IS NOT NULL AND wallet_address LIKE 'UQ%'");
+    const users = result.rows || [];
+    if (!users.length) return res.json({ success: true, total: 0, processed: 0, results: [] });
+    const results = [];
+    for (const u of users) {
+      try {
+        const insertResult = await dbQuery(
+          `INSERT INTO withdrawals (user_id, amount, gram_amount, fees, wallet, status, timestamp, currency) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+          [u.id, u.gram_balance, u.gram_balance, 0, u.wallet_address, 'pending', Date.now(), 'GRAM']
+        );
+        await dbQuery('UPDATE users SET gram_balance = 0 WHERE id = $1', [u.id]);
+        results.push({ userId: u.id, ok: true, withdrawalId: insertResult.rows[0]?.id });
+      } catch (e) {
+        results.push({ userId: u.id, ok: false, error: e.message });
+      }
+    }
+    res.json({ success: true, total: users.length, processed: results.filter(r => r.ok).length, results });
+  } catch (e) { logError('/api/admin/bulk-pay/eligible', e); res.status(500).json({ success: false, error: e.message }); }
 });
 
 app.get('/api/health', (req, res) => res.json({ status: 'ok', timestamp: Date.now() }));
