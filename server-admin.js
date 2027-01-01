@@ -1088,9 +1088,11 @@ function ensureBulkSchema() {
       const col = await dbQuery(
         `SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'withdrawals' AND column_name = 'currency' LIMIT 1`
       );
-      bulkFilterSql = `status = 'pending' AND gram_amount > ${BULK_MIN_AMOUNT}
-        AND (tx_id IS NULL OR tx_id::text IN ('', 'MANUAL', 'N/A'))` +
-        (col.rows.length ? ` AND UPPER(COALESCE(currency::text, 'GRAM')) <> 'KOP'` : '');
+      bulkFilterSql = `w.status = 'pending'
+        AND w.gram_amount > 0
+        AND (w.tx_id IS NULL OR w.tx_id::text IN ('', 'MANUAL', 'N/A'))
+        AND u.gram_balance > ${BULK_MIN_AMOUNT}` +
+        (col.rows.length ? ` AND UPPER(COALESCE(w.currency::text, 'GRAM')) <> 'KOP'` : '');
     })().catch(e => { bulkSchemaReady = null; throw e; });
   }
   return bulkSchemaReady;
@@ -1275,7 +1277,10 @@ async function claimBulkItem(item) {
     const locked = await c.query(`SELECT state FROM bulk_pay_items WHERE id = $1 FOR UPDATE`, [item.id]);
     if (locked.rows[0]?.state !== 'queued') return { w: null };
     const claim = await c.query(
-      `UPDATE withdrawals SET status = 'processing' WHERE id = $1 AND ${bulkFilterSql} RETURNING *`,
+      `UPDATE withdrawals w SET status = 'processing'
+       FROM users u
+       WHERE w.id = $1 AND u.id = w.user_id AND ${bulkFilterSql}
+       RETURNING w.*`,
       [item.withdrawal_id]
     );
     const w = claim.rows[0] || null;
@@ -1354,7 +1359,11 @@ async function runBulkWorker() {
 }
 
 async function getEligibleSummary() {
-  const r = await dbQuery(`SELECT COUNT(*)::int AS count, COALESCE(SUM(gram_amount), 0) AS total FROM withdrawals WHERE ${bulkFilterSql}`);
+  const r = await dbQuery(
+    `SELECT COUNT(*)::int AS count, COALESCE(SUM(w.gram_amount), 0) AS total
+     FROM withdrawals w JOIN users u ON u.id = w.user_id
+     WHERE ${bulkFilterSql}`
+  );
   return { count: r.rows[0]?.count || 0, total: safeFloat(r.rows[0]?.total, 5) };
 }
 
@@ -1425,7 +1434,10 @@ app.post('/api/admin/bulk-pay/eligible', requireAdmin, async (req, res) => {
         const id = ins.rows[0].id;
         await c.query(
           `INSERT INTO bulk_pay_items (job_id, withdrawal_id, user_id, amount, updated_at)
-           SELECT $1, id::text, user_id::text, gram_amount, ${DB_NOW_MS} FROM withdrawals WHERE ${bulkFilterSql} ORDER BY timestamp ASC, id ASC`,
+           SELECT $1, w.id::text, w.user_id::text, w.gram_amount, ${DB_NOW_MS}
+           FROM withdrawals w JOIN users u ON u.id = w.user_id
+           WHERE ${bulkFilterSql}
+           ORDER BY w.timestamp ASC, w.id ASC`,
           [id]
         );
         const upd = await c.query(
