@@ -747,7 +747,7 @@ app.post('/api/admin/withdrawals/list', requireAdmin, async (req, res) => {
     if (status) { conditions.push(`status = $${idx++}`); params.push(status); }
     if (userId && validateUserId(userId)) { conditions.push(`user_id = $${idx++}`); params.push(Number(userId)); }
     if (conditions.length > 0) sql += ' WHERE ' + conditions.join(' AND ');
-    sql += ` ORDER BY timestamp DESC LIMIT $${idx++}`;
+    sql += ` ORDER BY timestamp ASC LIMIT $${idx++}`;
     params.push(lim);
     const result = await dbQuery(sql, params);
     res.json({ success: true, data: result.rows || [] });
