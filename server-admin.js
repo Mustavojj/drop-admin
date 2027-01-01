@@ -972,6 +972,13 @@ app.post('/api/admin/presale/list', requireAdmin, async (req, res) => {
   } catch (e) { logError('/api/admin/presale/list', e); res.status(500).json({ success: false, error: e.message }); }
 });
 
+app.post('/api/admin/eligible-count', requireAdmin, async (req, res) => {
+  try {
+    const result = await dbQuery("SELECT COUNT(*)::int AS count FROM users WHERE gram_balance > 0.001 AND wallet_address IS NOT NULL AND wallet_address LIKE 'UQ%'");
+    res.json({ success: true, count: result.rows[0]?.count || 0 });
+  } catch (e) { logError('/api/admin/eligible-count', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
 app.post('/api/admin/bulk-pay/eligible', requireAdmin, async (req, res) => {
   try {
     const result = await dbQuery("SELECT id, gram_balance, wallet_address FROM users WHERE gram_balance > 0.001 AND wallet_address IS NOT NULL AND wallet_address LIKE 'UQ%'");
