@@ -41,7 +41,7 @@ a{color:var(--ice);text-decoration:none}
 .login-btn:disabled{background:#1c2638;color:#6d788c;cursor:not-allowed;box-shadow:none;transform:none}
 .login-error{color:var(--bad);font-size:12px;font-weight:700;min-height:20px;margin-top:10px}
 
-#app{display:none;width:100%;min-height:100dvh;padding-bottom:120px}
+#app{display:none;width:100%;min-height:100dvh;padding-bottom:90px}
 .container{max-width:1280px;margin:0 auto;padding:16px 14px}
 .app-header{position:sticky;top:0;z-index:50;background:rgba(7,9,14,.92);backdrop-filter:blur(14px);padding:12px 14px;border-bottom:1px solid rgba(232,197,107,.16);margin:-16px -14px 18px}
 .header-top{max-width:1280px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
@@ -218,7 +218,7 @@ select.form-input{appearance:none;cursor:pointer;background-image:linear-gradien
         <h1 class="header-title"><i class="fas fa-crown"></i> KOP ADMIN</h1>
       </div>
       <div class="header-actions">
-        <button class="btn btn-ghost btn-sm" onclick="loadStats(); loadEligibleCount()"><i class="fas fa-sync"></i> Refresh</button>
+        <button class="btn btn-ghost btn-sm" onclick="loadStats()"><i class="fas fa-sync"></i> Refresh</button>
         <button class="btn btn-danger btn-sm" onclick="logout()"><i class="fas fa-sign-out-alt"></i> Logout</button>
       </div>
     </div>
@@ -228,8 +228,6 @@ select.form-input{appearance:none;cursor:pointer;background-image:linear-gradien
     <div class="stats-grid">
       <div class="stat-card"><div class="stat-value" id="stat-users">-</div><div class="stat-label"><i class="fas fa-users"></i> Users</div></div>
       <div class="stat-card"><div class="stat-value" id="stat-verified">-</div><div class="stat-label"><i class="fas fa-check-circle"></i> Verified</div></div>
-      <div class="stat-card"><div class="stat-value" id="stat-eligible" style="color:#3dbe8b;">-</div><div class="stat-label"><i class="fas fa-star"></i> Eligible</div></div>
-      <div class="stat-card"><div class="stat-value" id="stat-pending-wd" style="color:#f39c12;">-</div><div class="stat-label"><i class="fas fa-clock"></i> Pending WD</div></div>
       <div class="stat-card"><div class="stat-value" id="stat-tasks">-</div><div class="stat-label"><i class="fas fa-tasks"></i> Tasks</div></div>
       <div class="stat-card"><div class="stat-value" id="stat-withdrawals">-</div><div class="stat-label"><i class="fas fa-arrow-up"></i> Withdrawals</div></div>
     </div>
@@ -343,37 +341,16 @@ select.form-input{appearance:none;cursor:pointer;background-image:linear-gradien
       <div class="glass-card">
         <div class="card-title"><i class="fas fa-bolt"></i> OxaPay Auto Pay</div>
         <div class="text-muted" style="margin-bottom:12px">Automatically approve all pending withdrawals via OxaPay and send payouts in one batch.</div>
+        <div id="eligible-stats-box" class="user-card-grid" style="margin-bottom:14px;">
+          <div class="user-card-item"><span class="label">Eligible Users</span><span class="value" id="eligible-count">-</span></div>
+          <div class="user-card-item"><span class="label">Total GRAM (&gt;0.001)</span><span class="value" id="eligible-total-gram">-</span></div>
+          <div class="user-card-item"><span class="label">Pending (&gt;0.001)</span><span class="value" id="eligible-pending-count">-</span></div>
+          <div class="user-card-item"><span class="label">Pending GRAM</span><span class="value" id="eligible-pending-gram">-</span></div>
+        </div>
         <div class="filter-actions">
           <button class="btn btn-success" id="bulk-pay-btn"><i class="fas fa-paper-plane"></i> Pay All Pending</button>
           <button class="btn btn-warning" id="retry-failed-btn"><i class="fas fa-redo"></i> Retry Failed</button>
-          <button class="btn btn-ghost" id="check-withdrawals-btn" onclick="checkWithdrawals()"><i class="fas fa-sync"></i> Check Status</button>
-        </div>
-      </div>
-
-      <div class="glass-card">
-        <div class="card-title"><i class="fas fa-users"></i> Bulk Pay Eligible Users</div>
-        <div class="text-muted" style="margin-bottom:12px">Pay all pending GRAM withdrawals above 0.001 GRAM via OxaPay. The process keeps running on the server even if you close this panel.</div>
-        <div class="user-card-grid" style="grid-template-columns:1fr 1fr;">
-          <div class="user-card-item" style="background:var(--inset);"><span class="label">Pending Withdrawals</span><span class="value" id="eligible-count-value">-</span></div>
-          <div class="user-card-item" style="background:var(--inset);"><span class="label">Total GRAM</span><span class="value" id="eligible-total-value">-</span></div>
-        </div>
-        <div id="eligible-count" class="text-muted" style="margin-bottom:10px;">Loading...</div>
-        <div class="filter-actions" style="margin-bottom:0;">
-          <button class="btn btn-success" id="pay-eligible-btn" onclick="bulkPayEligible()" disabled><i class="fas fa-play"></i> Pay All Eligible</button>
-          <button class="btn btn-danger hidden" id="stop-eligible-btn" onclick="stopBulkPay()"><i class="fas fa-stop"></i> Stop</button>
-          <button class="btn btn-ghost" onclick="loadEligibleCount()"><i class="fas fa-sync"></i> Refresh</button>
-        </div>
-        <div id="eligible-progress" class="hidden" style="margin-top:16px;padding-top:14px;border-top:1px solid rgba(232,197,107,.15);">
-          <div class="flex" style="justify-content:space-between;flex-wrap:wrap;">
-            <span id="eligible-progress-label" class="text-muted"></span>
-            <span id="eligible-progress-text" class="progress-text">0 / 0</span>
-          </div>
-          <div style="height:12px;background:#0b1220;border-radius:999px;overflow:hidden;margin:10px 0;">
-            <div id="eligible-progress-fill" style="height:100%;background:linear-gradient(90deg,#3dbe8b,#2a9d6c);width:0%;transition:width .4s;"></div>
-          </div>
-          <div id="eligible-paid-text" class="text-muted" style="margin-bottom:10px;"></div>
-          <div id="eligible-chips" class="flex flex-wrap"></div>
-          <div id="eligible-notes" class="text-muted" style="margin-top:10px;word-break:break-word;"></div>
+          <button class="btn btn-ghost btn-sm" id="eligible-refresh-btn"><i class="fas fa-sync"></i> Refresh Stats</button>
         </div>
       </div>
 
@@ -381,13 +358,19 @@ select.form-input{appearance:none;cursor:pointer;background-image:linear-gradien
         <div class="card-title"><i class="fas fa-filter"></i> Filter Withdrawals</div>
         <div class="filter-row">
           <input class="form-input" id="withdrawal-search-user" placeholder="User ID..." type="number">
-          <input class="form-input" id="withdrawal-limit" type="number" placeholder="Limit" value="50" style="max-width:100px;">
           <select class="form-input" id="withdrawal-search-status">
             <option value="">All Status</option>
             <option value="pending">Pending</option>
             <option value="processing">Processing</option>
             <option value="completed">Completed</option>
             <option value="failed">Failed</option>
+          </select>
+          <select class="form-input" id="withdrawal-min-amount">
+            <option value="">All Amounts</option>
+            <option value="0.20">≥ 0.20 GRAM</option>
+            <option value="0.30">≥ 0.30 GRAM</option>
+            <option value="0.50">≥ 0.50 GRAM</option>
+            <option value="1">≥ 1.00 GRAM</option>
           </select>
         </div>
         <div class="filter-actions">
@@ -469,22 +452,6 @@ select.form-input{appearance:none;cursor:pointer;background-image:linear-gradien
       </div>
     </div>
 
-    <div class="tab-content" id="tab-presale">
-      <div class="glass-card">
-        <div class="card-title"><i class="fas fa-dollar-sign"></i> Pre-sale Purchases</div>
-        <div class="filter-row">
-          <select class="form-input" id="presale-sort" onchange="syncPresaleFilter()"><option value="latest">Latest</option><option value="highest">Highest</option><option value="all">All</option></select>
-          <input class="form-input" id="presale-limit" type="number" min="1" placeholder="Limit" value="10">
-        </div>
-        <div class="filter-actions">
-          <button class="btn btn-primary" onclick="loadPresale()"><i class="fas fa-search"></i> Search</button>
-        </div>
-        <div id="presale-container"></div>
-      </div>
-    </div>
-
-
-
   </div>
 </div>
 
@@ -495,8 +462,6 @@ select.form-input{appearance:none;cursor:pointer;background-image:linear-gradien
   <button class="nav-btn" data-tab="withdrawals"><i class="fas fa-arrow-up"></i><span>Withdraw</span></button>
   <button class="nav-btn" data-tab="topusers"><i class="fas fa-chart-line"></i><span>Top</span></button>
   <button class="nav-btn" data-tab="broadcast"><i class="fas fa-bullhorn"></i><span>Broadcast</span></button>
-  <button class="nav-btn" data-tab="presale"><i class="fas fa-dollar-sign"></i><span>Pre-sale</span></button>
-
 </div>
 
 <div class="modal" id="balance-modal">
@@ -725,194 +690,6 @@ document.addEventListener('touchstart', (e) => {
 document.addEventListener('touchend', () => { clearTimeout(longPressTimer); });
 document.addEventListener('touchmove', () => { clearTimeout(longPressTimer); });
 
-function syncPresaleFilter() {
-  const all = document.getElementById('presale-sort').value === 'all';
-  const lim = document.getElementById('presale-limit');
-  lim.disabled = all;
-  lim.style.opacity = all ? '.45' : '1';
-}
-
-async function loadPresale() {
-  const sort = document.getElementById('presale-sort').value;
-  const limit = Math.max(1, parseInt(document.getElementById('presale-limit').value) || 10);
-  const c = document.getElementById('presale-container');
-  c.innerHTML = '<div class="text-center mt-12"><span class="spinner"></span></div>';
-  const r = await apiCall('/admin/presale/list', { sort, limit });
-  if (!r || !r.success) { c.innerHTML = '<div class="empty-state"><i class="fas fa-triangle-exclamation"></i><p>Failed to load purchases</p></div>'; return; }
-  const list = r.data || [];
-  if (!list.length) { c.innerHTML = '<div class="empty-state"><i class="fas fa-dollar-sign"></i><p>No purchases found</p></div>'; return; }
-  const totalKop = list.reduce((s, p) => s + (Number(p.amount_kop) || 0), 0);
-  const totalGram = list.reduce((s, p) => s + (Number(p.amount_gram) || 0), 0);
-  c.innerHTML = `<div class="text-muted" style="margin-bottom:10px;">${list.length} purchases · ${totalKop.toLocaleString('en-US')} KOP · ${parseFloat(totalGram.toFixed(5))} GRAM</div>` + list.map(p => `
-    <div class="list-card">
-      <div class="list-card-header">
-        <div class="list-card-title">
-          <span class="list-card-name selectable">${esc(p.first_name || 'User')}</span>
-          <span class="list-card-id selectable">#${esc(p.user_id)}</span>
-          ${p.username ? `<span class="text-muted selectable">@${esc(p.username)}</span>` : ''}
-        </div>
-        <span class="badge badge-completed">Completed</span>
-      </div>
-      <div class="list-card-body">
-        <div class="row"><span class="label">KOP:</span><span class="selectable">${(Number(p.amount_kop) || 0).toLocaleString('en-US')}</span></div>
-        <div class="row"><span class="label">GRAM:</span><span class="selectable">${esc(p.amount_gram)}</span></div>
-        <div class="row"><span class="label">Wallet:</span>${p.wallet_address
-          ? `<span class="mono selectable" style="font-size:11px;word-break:break-all;min-width:0;flex:1;">${esc(p.wallet_address)}</span><button class="btn btn-ghost btn-sm presale-copy" data-wallet="${esc(p.wallet_address)}"><i class="fas fa-copy"></i></button>`
-          : '<span>N/A</span>'}</div>
-        <div class="row"><span class="label">Date:</span><span class="selectable">${formatDate(p.created_at)}</span></div>
-      </div>
-    </div>`).join('');
-}
-
-let bulkTimer = null;
-let bulkState = { count: 0, total: 0, job: null };
-let bulkStarting = false;
-let bulkWatching = null;
-
-function isBulkActive(job) {
-  return !!job && (job.status === 'running' || job.remaining > 0);
-}
-
-function renderBulk(data) {
-  bulkState = { count: data.count || 0, total: data.total || 0, job: data.job || null };
-  const job = bulkState.job;
-  const active = isBulkActive(job);
-  document.getElementById('eligible-count-value').textContent = bulkState.count;
-  document.getElementById('eligible-total-value').textContent = formatGram(bulkState.total);
-  document.getElementById('eligible-count').classList.add('hidden');
-
-  const btn = document.getElementById('pay-eligible-btn');
-  btn.disabled = active || bulkStarting || bulkState.count === 0;
-  btn.innerHTML = active ? '<span class="spinner"></span> Paying...' : '<i class="fas fa-play"></i> Pay All Eligible';
-  document.getElementById('stop-eligible-btn').classList.toggle('hidden', !(job && job.status === 'running'));
-
-  const prog = document.getElementById('eligible-progress');
-  if (!job) { prog.classList.add('hidden'); return; }
-  prog.classList.remove('hidden');
-  const pct = job.total > 0 ? Math.round((job.processed / job.total) * 100) : 0;
-  document.getElementById('eligible-progress-fill').style.width = pct + '%';
-  const label = active ? 'In progress' : job.status === 'completed' ? 'Completed' : 'Stopped';
-  document.getElementById('eligible-progress-label').textContent = `${label} · Batch #${job.id}`;
-  document.getElementById('eligible-progress-text').textContent = `${job.processed} / ${job.total} (${pct}%)`;
-  document.getElementById('eligible-paid-text').textContent = `Paid ${formatGram(job.paid_amount)} / ${formatGram(job.total_amount)} GRAM`;
-  const chips = [`<span class="badge badge-active">Paid ${job.paid}</span>`, `<span class="badge badge-rejected">Failed ${job.failed}</span>`];
-  if (job.skipped) chips.push(`<span class="badge badge-completed">Skipped ${job.skipped}</span>`);
-  if (job.review) chips.push(`<span class="badge badge-pending">Needs review ${job.review}</span>`);
-  if (job.cancelled) chips.push(`<span class="badge badge-completed">Not sent ${job.cancelled}</span>`);
-  document.getElementById('eligible-chips').innerHTML = chips.join('');
-  let notes = '';
-  if (job.stop_reason) notes += `<div style="color:var(--warn);margin-bottom:4px;">${esc(job.stop_reason)}</div>`;
-  if (job.review) notes += '<div style="color:var(--warn);margin-bottom:4px;">Check these payouts in OxaPay before retrying. They are kept as processing to avoid double payment.</div>';
-  notes += (job.issues || []).map(i => `<div>#${esc(i.withdrawal_id)} · ${esc(i.error || i.state)}</div>`).join('');
-  document.getElementById('eligible-notes').innerHTML = notes;
-}
-
-function scheduleBulkPoll() {
-  clearTimeout(bulkTimer);
-  bulkTimer = setTimeout(pollBulkStatus, 3000);
-}
-
-function handleBulkData(data) {
-  renderBulk(data);
-  const job = data.job;
-  if (isBulkActive(job)) {
-    bulkWatching = job.id;
-    scheduleBulkPoll();
-  } else {
-    clearTimeout(bulkTimer);
-    if (job && bulkWatching === job.id) {
-      bulkWatching = null;
-      toast(`Bulk payout ${job.status === 'completed' ? 'finished' : 'stopped'}: ${job.paid} paid, ${job.failed} failed`, job.status === 'completed' && !job.failed && !job.review ? 'success' : 'warning');
-      loadStats();
-      if (document.querySelector('#withdrawals-container .list-card')) loadWithdrawals();
-    }
-  }
-}
-
-async function pollBulkStatus() {
-  if (!adminToken) return;
-  try {
-    const res = await fetch(API_URL + '/admin/bulk-pay/status', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + adminToken },
-      body: '{}'
-    });
-    if (res.status === 401) { toast('Session expired. The payout continues on the server.', 'warning'); setTimeout(logout, 2500); return; }
-    const data = await res.json();
-    if (res.ok && data.success) { handleBulkData(data); return; }
-  } catch (e) {}
-  bulkTimer = setTimeout(pollBulkStatus, 6000);
-}
-
-async function loadEligibleCount(onStart = false) {
-  const el = document.getElementById('eligible-count');
-  if (onStart) {
-    try {
-      const res = await fetch(API_URL + '/admin/bulk-pay/status', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + adminToken },
-        body: '{}'
-      });
-      const data = await res.json();
-      if (!res.ok || !data.success) return;
-      handleBulkData(data);
-      if (isBulkActive(data.job)) {
-        const tab = document.querySelector('.nav-btn[data-tab="withdrawals"]');
-        if (tab) tab.click();
-      }
-    } catch (e) {}
-    return;
-  }
-  const r = await apiCall('/admin/eligible-count', {});
-  if (r && r.success) handleBulkData(r);
-  else { el.textContent = 'Failed to load eligible withdrawals'; el.classList.remove('hidden'); }
-}
-
-async function bulkPayEligible() {
-  if (bulkStarting || isBulkActive(bulkState.job)) return;
-  await loadEligibleCount();
-  if (isBulkActive(bulkState.job)) return;
-  if (!bulkState.count) { toast('No eligible pending withdrawals', 'warning'); return; }
-  showConfirm('Bulk Pay', `Pay ${bulkState.count} pending withdrawals (${formatGram(bulkState.total)} GRAM) via OxaPay?`, async () => {
-    if (bulkStarting) return;
-    bulkStarting = true;
-    const btn = document.getElementById('pay-eligible-btn');
-    btn.disabled = true;
-    btn.innerHTML = '<span class="spinner"></span> Starting...';
-    const r = await apiCall('/admin/bulk-pay/eligible', {});
-    bulkStarting = false;
-    if (r && r.success) {
-      bulkWatching = r.job ? r.job.id : null;
-      toast('Bulk payout started', 'success');
-    }
-    renderBulk(r && r.success ? { ...bulkState, job: r.job } : bulkState);
-    if (r && r.success) scheduleBulkPoll();
-    await loadEligibleCount();
-  }, false);
-}
-
-function stopBulkPay() {
-  showConfirm('Stop Bulk Pay', 'Stop this batch? Remaining withdrawals will stay pending.', async () => {
-    const r = await apiCall('/admin/bulk-pay/stop', {});
-    if (r && r.success) { toast('Bulk payout stopped', 'warning'); await loadEligibleCount(); }
-  });
-}
-
-async function checkWithdrawals() {
-  const btn = document.getElementById('check-withdrawals-btn');
-  const prev = btn.innerHTML;
-  btn.disabled = true;
-  btn.innerHTML = '<span class="spinner"></span> Checking...';
-  const data = await apiCall('/admin/check-withdrawals', {});
-  btn.disabled = false;
-  btn.innerHTML = prev;
-  if (data && data.success) {
-    toast(`Checked: ${data.checked} · Updated: ${data.updated} · Failed: ${data.failed}`, 'success');
-    loadStats();
-    loadEligibleCount();
-  }
-}
-
 document.addEventListener('DOMContentLoaded', () => {
   document.querySelectorAll('.nav-btn').forEach(tab => {
     tab.addEventListener('click', function() {
@@ -920,18 +697,11 @@ document.addEventListener('DOMContentLoaded', () => {
       document.querySelectorAll('.tab-content').forEach(c => c.classList.remove('active'));
       this.classList.add('active');
       document.getElementById('tab-' + this.getAttribute('data-tab')).classList.add('active');
-      if (this.getAttribute('data-tab') === 'withdrawals') loadEligibleCount();
-      if (this.getAttribute('data-tab') === 'presale' && !document.getElementById('presale-container').innerHTML) loadPresale();
       window.scrollTo({ top: 0, behavior: 'smooth' });
     });
   });
 
   document.getElementById('task-create-category').addEventListener('change', toggleRewardFields);
-  document.getElementById('presale-container').addEventListener('click', e => {
-    const b = e.target.closest('.presale-copy');
-    if (b) copyText(b.getAttribute('data-wallet'));
-  });
-  syncPresaleFilter();
 
   if (checkSessionValid()) {
     document.getElementById('login-screen').style.display = 'none';
@@ -953,7 +723,7 @@ function toggleRewardFields() {
 
 function initApp() {
   loadStats();
-  loadEligibleCount(true);
+  loadEligibleStats();
   localStorage.setItem(LOCK_KEY, String(Date.now() + 15*60*1000));
   setupEventListeners();
   toggleRewardFields();
@@ -973,14 +743,14 @@ function setupEventListeners() {
   document.getElementById('retry-failed-btn').addEventListener('click', bulkPayFailed);
   document.getElementById('broadcast-preview-btn').addEventListener('click', previewBroadcast);
   document.getElementById('broadcast-send-btn').addEventListener('click', sendBroadcast);
+  const eligibleBtn = document.getElementById('eligible-refresh-btn');
+  if (eligibleBtn) eligibleBtn.addEventListener('click', loadEligibleStats);
 }
 
 async function loadStats() {
   const r = await apiCall('/admin/stats');
   if (r && r.success) {
     document.getElementById('stat-users').textContent = r.data.totalUsers || 0;
-    document.getElementById('stat-eligible').textContent = r.data.eligibleUsers || 0;
-    document.getElementById('stat-pending-wd').textContent = r.data.pendingWithdrawals || 0;
     document.getElementById('stat-verified').textContent = r.data.verifiedUsers || 0;
     document.getElementById('stat-tasks').textContent = r.data.totalTasks || 0;
     document.getElementById('stat-withdrawals').textContent = r.data.totalWithdrawals || 0;
@@ -1205,6 +975,7 @@ let withdrawalsCache = new Map();
 function clearWithdrawalFilters() {
   document.getElementById('withdrawal-search-user').value = '';
   document.getElementById('withdrawal-search-status').value = '';
+  document.getElementById('withdrawal-min-amount').value = '';
   document.getElementById('withdrawals-container').innerHTML = '';
   withdrawalsCache.clear();
 }
@@ -1212,10 +983,15 @@ function clearWithdrawalFilters() {
 async function loadWithdrawals() {
   const userId = document.getElementById('withdrawal-search-user').value;
   const status = document.getElementById('withdrawal-search-status').value;
-  const limit = parseInt(document.getElementById('withdrawal-limit')?.value) || 50;
+  const minAmount = document.getElementById('withdrawal-min-amount').value;
   const c = document.getElementById('withdrawals-container');
   c.innerHTML = '<div class="text-center mt-12"><span class="spinner"></span></div>';
-  const r = await apiCall('/admin/withdrawals/list', { userId: userId?parseInt(userId):null, status: status||null, limit });
+  const payload = {
+    userId: userId ? parseInt(userId) : null,
+    status: status || null,
+    minAmount: minAmount ? parseFloat(minAmount) : null
+  };
+  const r = await apiCall('/admin/withdrawals/list', payload);
   if (!r || !r.success) { c.innerHTML = '<div class="empty-state"><i class="fas fa-inbox"></i><p>No withdrawals</p></div>'; return; }
   const ws = r.data || [];
   if (!ws.length) { c.innerHTML = '<div class="empty-state"><i class="fas fa-inbox"></i><p>No withdrawals found</p></div>'; return; }
@@ -1224,6 +1000,16 @@ async function loadWithdrawals() {
   ws.forEach(w => withdrawalsCache.set(w.id, w));
 
   c.innerHTML = ws.map(w => renderWithdrawalCard(w)).join('');
+}
+
+async function loadEligibleStats() {
+  const r = await apiCall('/admin/users/eligible-stats');
+  if (!r || !r.success || !r.data) return;
+  const d = r.data;
+  document.getElementById('eligible-count').textContent = d.eligibleUsers || 0;
+  document.getElementById('eligible-total-gram').textContent = formatGram(d.totalGram);
+  document.getElementById('eligible-pending-count').textContent = d.pendingWithdrawals || 0;
+  document.getElementById('eligible-pending-gram').textContent = formatGram(d.pendingGram);
 }
 
 function renderWithdrawalCard(w) {
@@ -1280,6 +1066,8 @@ function removeWithdrawalCard(id) {
 
 async function paySingle(id) {
   showConfirm('Pay Withdrawal', 'Send payout for withdrawal #' + id + ' via OxaPay?', async () => {
+    const actionsEl = document.getElementById('withdrawal-actions-' + id);
+    if (actionsEl) actionsEl.style.visibility = 'hidden';
     const r = await apiCall('/admin/withdrawals/pay', { withdrawalId: id });
     if (r && r.success) {
       toast('Payout sent!', 'success');
@@ -1289,16 +1077,21 @@ async function paySingle(id) {
       });
     } else if (r && r.error) {
       toast(r.error, 'error');
+      if (actionsEl) actionsEl.style.visibility = 'visible';
     }
   }, false);
 }
 
 async function rejectWithdrawal(id) {
   showConfirm('Reject Withdrawal', 'Reject withdrawal #' + id + '? (No refund)', async () => {
+    const actionsEl = document.getElementById('withdrawal-actions-' + id);
+    if (actionsEl) actionsEl.style.visibility = 'hidden';
     const r = await apiCall('/admin/withdrawals/reject', { withdrawalId: id });
     if (r && r.success) {
       toast('Withdrawal rejected', 'success');
-      removeWithdrawalCard(id);
+      updateWithdrawalCard(id, { status: 'failed' });
+    } else {
+      if (actionsEl) actionsEl.style.visibility = 'visible';
     }
   });
 }
@@ -1329,6 +1122,7 @@ async function bulkPayPending() {
           });
         }
       });
+      loadEligibleStats();
     }
   }, false);
 }
@@ -1349,6 +1143,7 @@ async function bulkPayFailed() {
           });
         }
       });
+      loadEligibleStats();
     }
   }, false);
 }
