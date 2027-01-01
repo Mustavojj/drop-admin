@@ -780,7 +780,7 @@ app.post('/api/admin/topusers/list', requireAdmin, async (req, res) => {
 
 app.post('/api/admin/withdrawals/list', requireAdmin, async (req, res) => {
   try {
-    const { status, userId, limit } = req.body;
+    const { status, userId, limit, minAmount, maxAmount } = req.body;
     const lim = Math.min(parseInt(limit) || 50, 500);
     let sql = 'SELECT * FROM withdrawals';
     const conditions = [];
@@ -788,6 +788,14 @@ app.post('/api/admin/withdrawals/list', requireAdmin, async (req, res) => {
     let idx = 1;
     if (status) { conditions.push(`status = $${idx++}`); params.push(status); }
     if (userId && validateUserId(userId)) { conditions.push(`user_id = $${idx++}`); params.push(Number(userId)); }
+    if (typeof minAmount === 'number' && !isNaN(minAmount)) {
+      conditions.push(`amount > $${idx++}`);
+      params.push(minAmount);
+    }
+    if (typeof maxAmount === 'number' && !isNaN(maxAmount)) {
+      conditions.push(`amount < $${idx++}`);
+      params.push(maxAmount);
+    }
     if (conditions.length > 0) sql += ' WHERE ' + conditions.join(' AND ');
     sql += ` ORDER BY timestamp ASC LIMIT $${idx++}`;
     params.push(lim);
