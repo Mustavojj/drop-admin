@@ -1298,6 +1298,16 @@ function removeWithdrawalCard(id) {
   }
 }
 
+function clearCardActions(id) {
+  const actions = document.getElementById(`withdrawal-actions-${id}`);
+  if (actions) actions.innerHTML = '';
+  const card = document.getElementById(`withdrawal-card-${id}`);
+  if (card) {
+    const btns = card.querySelectorAll('button');
+    btns.forEach(b => { b.disabled = true; b.remove(); });
+  }
+}
+
 async function paySingle(id) {
   showConfirm('Pay Withdrawal', 'Send payout for withdrawal #' + id + ' via OxaPay?', async () => {
     const r = await apiCall('/admin/withdrawals/pay', { withdrawalId: id });
@@ -1307,6 +1317,7 @@ async function paySingle(id) {
         status: r.status === 'processing' ? 'processing' : 'completed',
         tx_id: r.trackId || undefined
       });
+      clearCardActions(id);
     } else if (r && r.error) {
       toast(r.error, 'error');
     }
@@ -1347,6 +1358,7 @@ async function bulkPayPending() {
             status: res.status === 'processing' ? 'processing' : 'completed',
             tx_id: res.trackId || undefined
           });
+          clearCardActions(res.id);
         }
       });
     }
@@ -1367,6 +1379,7 @@ async function bulkPayFailed() {
             status: res.status === 'processing' ? 'processing' : 'completed',
             tx_id: res.trackId || undefined
           });
+          clearCardActions(res.id);
         }
       });
     }
