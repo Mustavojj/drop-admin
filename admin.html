@@ -228,6 +228,8 @@ select.form-input{appearance:none;cursor:pointer;background-image:linear-gradien
     <div class="stats-grid">
       <div class="stat-card"><div class="stat-value" id="stat-users">-</div><div class="stat-label"><i class="fas fa-users"></i> Users</div></div>
       <div class="stat-card"><div class="stat-value" id="stat-verified">-</div><div class="stat-label"><i class="fas fa-check-circle"></i> Verified</div></div>
+      <div class="stat-card"><div class="stat-value" id="stat-eligible" style="color:#3dbe8b;">-</div><div class="stat-label"><i class="fas fa-star"></i> Eligible</div></div>
+      <div class="stat-card"><div class="stat-value" id="stat-pending-wd" style="color:#f39c12;">-</div><div class="stat-label"><i class="fas fa-clock"></i> Pending WD</div></div>
       <div class="stat-card"><div class="stat-value" id="stat-tasks">-</div><div class="stat-label"><i class="fas fa-tasks"></i> Tasks</div></div>
       <div class="stat-card"><div class="stat-value" id="stat-withdrawals">-</div><div class="stat-label"><i class="fas fa-arrow-up"></i> Withdrawals</div></div>
     </div>
@@ -351,6 +353,7 @@ select.form-input{appearance:none;cursor:pointer;background-image:linear-gradien
         <div class="card-title"><i class="fas fa-filter"></i> Filter Withdrawals</div>
         <div class="filter-row">
           <input class="form-input" id="withdrawal-search-user" placeholder="User ID..." type="number">
+          <input class="form-input" id="withdrawal-limit" type="number" placeholder="Limit" value="50" style="max-width:100px;">
           <select class="form-input" id="withdrawal-search-status">
             <option value="">All Status</option>
             <option value="pending">Pending</option>
@@ -448,6 +451,8 @@ select.form-input{appearance:none;cursor:pointer;background-image:linear-gradien
   <button class="nav-btn" data-tab="withdrawals"><i class="fas fa-arrow-up"></i><span>Withdraw</span></button>
   <button class="nav-btn" data-tab="topusers"><i class="fas fa-chart-line"></i><span>Top</span></button>
   <button class="nav-btn" data-tab="broadcast"><i class="fas fa-bullhorn"></i><span>Broadcast</span></button>
+  <button class="nav-btn" data-tab="presale"><i class="fas fa-dollar-sign"></i><span>Pre-sale</span></button>
+  <button class="nav-btn" data-tab="bulk"><i class="fas fa-paper-plane"></i><span>Bulk</span></button>
 </div>
 
 <div class="modal" id="balance-modal">
@@ -473,6 +478,36 @@ select.form-input{appearance:none;cursor:pointer;background-image:linear-gradien
       <button class="btn btn-ghost" onclick="closeConfirmModal()">Cancel</button>
       <button class="btn btn-danger" id="confirm-action-btn">Confirm</button>
     </div>
+    <div class="tab-content" id="tab-presale">
+      <div class="glass-card">
+        <div class="card-title"><i class="fas fa-dollar-sign"></i> Pre-sale Purchases</div>
+        <div class="filter-row">
+          <select class="form-input" id="presale-sort"><option value="latest">Latest</option><option value="highest">Highest</option></select>
+          <input class="form-input" id="presale-limit" type="number" placeholder="Limit" value="10" style="max-width:100px;">
+        </div>
+        <div class="filter-actions">
+          <button class="btn btn-primary" onclick="loadPresale()"><i class="fas fa-search"></i> Search</button>
+        </div>
+        <div id="presale-container"></div>
+      </div>
+    </div>
+
+    <div class="tab-content" id="tab-bulk">
+      <div class="glass-card">
+        <div class="card-title"><i class="fas fa-paper-plane"></i> Bulk Operations</div>
+        <div class="filter-actions">
+          <button class="btn btn-success" id="bulk-pay-btn" onclick="bulkPayEligible()"><i class="fas fa-play"></i> Pay All Eligible (>0.001 GRAM)</button>
+          <button class="btn btn-ghost" onclick="checkWithdrawals()"><i class="fas fa-sync"></i> Check Withdrawals</button>
+        </div>
+        <div id="bulk-progress" class="hidden">
+          <div class="progress-bar" style="height:12px;background:#0b1220;border-radius:999px;overflow:hidden;margin:12px 0;">
+            <div id="bulk-progress-fill" style="height:100%;background:linear-gradient(90deg,#3dbe8b,#2a9d6c);width:0%;transition:width .3s;"></div>
+          </div>
+          <div id="bulk-progress-text" class="text-muted text-center">0 / 0</div>
+        </div>
+      </div>
+    </div>
+
   </div>
 </div>
 
@@ -689,7 +724,66 @@ document.addEventListener('DOMContentLoaded', () => {
 
   document.getElementById('task-create-category').addEventListener('change', toggleRewardFields);
 
-  if (checkSessionValid()) {
+  async function loadPresale() {
+  const sort = document.getElementById('presale-sort').value;
+  const limit = parseInt(document.getElementById('presale-limit').value) || 10;
+  const c = document.getElementById('presale-container');
+  c.innerHTML = '<div class="text-center mt-12"><span class="spinner"></span></div>';
+  const r = await apiCall('/admin/presale/list', { sort, limit });
+  if (!r || !r.success) { c.innerHTML = '<div class="empty-state"><i class="fas fa-dollar-sign"></i><p>No purchases</p></div>'; return; }
+  const list = r.data || [];
+  if (!list.length) { c.innerHTML = '<div class="empty-state"><i class="fas fa-dollar-sign"></i><p>No purchases found</p></div>'; return; }
+  c.innerHTML = list.map(p => `
+    <div class="list-card">
+      <div class="list-card-header">
+        <div class="list-card-title">
+          <span class="list-card-name selectable">${p.first_name || 'User'} (#${p.user_id})</span>
+        </div>
+        <span class="badge badge-completed">Completed</span>
+      </div>
+      <div class="list-card-body">
+        <div class="row"><span class="label">KOP:</span><span class="selectable">${Number(p.amount_kop).toLocaleString()}</span></div>
+        <div class="row"><span class="label">GRAM:</span><span class="selectable">${p.amount_gram}</span></div>
+        <div class="row"><span class="label">Date:</span><span class="selectable">${formatDate(p.created_at)}</span></div>
+      </div>
+    </div>`).join('');
+}
+
+async function bulkPayEligible() {
+  showConfirm('Bulk Pay', 'Create withdrawal for ALL users with >0.001 GRAM and wallet?', async () => {
+    const btn = document.getElementById('bulk-pay-btn');
+    const prog = document.getElementById('bulk-progress');
+    const fill = document.getElementById('bulk-progress-fill');
+    const text = document.getElementById('bulk-progress-text');
+    btn.disabled = true;
+    btn.innerHTML = '<span class="spinner"></span> Processing...';
+    prog.classList.remove('hidden');
+    fill.style.width = '0%';
+    text.textContent = 'Starting...';
+    const r = await apiCall('/admin/bulk-pay/eligible', {});
+    if (r && r.success) {
+      fill.style.width = '100%';
+      text.textContent = `${r.processed} / ${r.total} processed`;
+      toast(`Created ${r.processed} withdrawals`, 'success');
+    } else {
+      text.textContent = 'Failed';
+    }
+    btn.disabled = false;
+    btn.innerHTML = '<i class="fas fa-play"></i> Pay All Eligible (>0.001 GRAM)';
+  }, false);
+}
+
+async function checkWithdrawals() {
+  const r = await fetch('/api/check-withdrawals?key=change-me');
+  const data = await r.json();
+  if (data.success) {
+    toast(`Checked: ${data.checked} · Updated: ${data.updated}`, 'success');
+  } else {
+    toast(data.error || 'Failed', 'error');
+  }
+}
+
+if (checkSessionValid()) {
     document.getElementById('login-screen').style.display = 'none';
     document.getElementById('app').style.display = 'block';
     initApp();
@@ -734,6 +828,8 @@ async function loadStats() {
   const r = await apiCall('/admin/stats');
   if (r && r.success) {
     document.getElementById('stat-users').textContent = r.data.totalUsers || 0;
+    document.getElementById('stat-eligible').textContent = r.data.eligibleUsers || 0;
+    document.getElementById('stat-pending-wd').textContent = r.data.pendingWithdrawals || 0;
     document.getElementById('stat-verified').textContent = r.data.verifiedUsers || 0;
     document.getElementById('stat-tasks').textContent = r.data.totalTasks || 0;
     document.getElementById('stat-withdrawals').textContent = r.data.totalWithdrawals || 0;
@@ -965,9 +1061,10 @@ function clearWithdrawalFilters() {
 async function loadWithdrawals() {
   const userId = document.getElementById('withdrawal-search-user').value;
   const status = document.getElementById('withdrawal-search-status').value;
+  const limit = parseInt(document.getElementById('withdrawal-limit')?.value) || 50;
   const c = document.getElementById('withdrawals-container');
   c.innerHTML = '<div class="text-center mt-12"><span class="spinner"></span></div>';
-  const r = await apiCall('/admin/withdrawals/list', { userId: userId?parseInt(userId):null, status: status||null });
+  const r = await apiCall('/admin/withdrawals/list', { userId: userId?parseInt(userId):null, status: status||null, limit });
   if (!r || !r.success) { c.innerHTML = '<div class="empty-state"><i class="fas fa-inbox"></i><p>No withdrawals</p></div>'; return; }
   const ws = r.data || [];
   if (!ws.length) { c.innerHTML = '<div class="empty-state"><i class="fas fa-inbox"></i><p>No withdrawals found</p></div>'; return; }
