@@ -17,7 +17,12 @@ app.set('trust proxy', 1);
 const limiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   max: 300,
-  message: { error: 'Too many requests, please try again later.' }
+  message: { error: 'Too many requests, please try again later.' },
+  skip: (req) => {
+    if (req.path !== '/admin/bulk-pay/status') return false;
+    const auth = req.headers.authorization || '';
+    return auth.startsWith('Bearer ') && validateSession(auth.slice(7));
+  }
 });
 
 app.use(cors({ origin: true, credentials: true }));
@@ -240,7 +245,44 @@ function buildExplorerMarkup(txHash) {
   return { inline_keyboard: rows };
 }
 
-async function processWithdrawalPayout(w) {
+const payoutsInFlight = new Set();
+
+function describePayoutError(err) {
+  if (!err) return 'Unknown error';
+  if (typeof err === 'string') return err;
+  if (err instanceof Error) return err.message || 'Unknown error';
+  if (typeof err === 'object') return err.message || err.key || err.type || JSON.stringify(err);
+  return String(err);
+}
+
+async function processWithdrawalPayout(w, opts = {}) {
+  const key = String(w.id);
+  if (payoutsInFlight.has(key)) return { ok: false, skipped: true, reason: 'Payout already in progress' };
+  payoutsInFlight.add(key);
+  try {
+    if (opts.bulk) return await executeBulkPayout(w, opts);
+    if (w.status === 'completed') return { ok: true, skipped: true, reason: 'already completed' };
+    if (String(w.currency || '').toUpperCase() === 'KOP') {
+      return { ok: false, reason: 'KOP withdrawals cannot be paid via OxaPay' };
+    }
+    if (await isWithdrawalHeldByBulk(key)) {
+      return { ok: false, reason: 'Withdrawal is locked by a bulk payout' };
+    }
+    if (w.status === 'processing') {
+      return { ok: false, reason: 'Withdrawal is already processing' };
+    }
+    const claim = await dbQuery(
+      "UPDATE withdrawals SET status = 'processing' WHERE id = $1 AND status = $2 RETURNING *",
+      [w.id, w.status]
+    );
+    if (!claim.rows[0]) return { ok: false, skipped: true, reason: 'Withdrawal status changed, refresh and try again' };
+    return await executeWithdrawalPayout({ ...claim.rows[0], status: w.status });
+  } finally {
+    payoutsInFlight.delete(key);
+  }
+}
+
+async function executeWithdrawalPayout(w) {
   const userId = w.user_id;
   try {
     if (w.status === 'completed') return { ok: true, skipped: true, reason: 'already completed' };
@@ -796,7 +838,11 @@ app.post('/api/admin/withdrawals/reject', requireAdmin, async (req, res) => {
       return res.status(404).json({ success: false, error: 'Withdrawal not found' });
     }
     if (w.status === 'completed') return res.status(400).json({ success: false, error: 'Cannot reject a completed withdrawal' });
-    await dbQuery('UPDATE withdrawals SET status = $1 WHERE id = $2', ['failed', w.id]);
+    if (payoutsInFlight.has(String(w.id)) || await isWithdrawalHeldByBulk(w.id)) {
+      return res.status(409).json({ success: false, error: 'Withdrawal payout is in progress or needs review' });
+    }
+    const upd = await dbQuery('UPDATE withdrawals SET status = $1 WHERE id = $2 AND status IS NOT DISTINCT FROM $3 RETURNING id', ['failed', w.id, w.status]);
+    if (!upd.rows[0]) return res.status(409).json({ success: false, error: 'Withdrawal status changed, refresh and try again' });
     res.json({ success: true });
   } catch (e) { logError('/api/admin/withdrawals/reject', e); res.status(500).json({ success: false, error: e.message }); }
 });
@@ -816,6 +862,9 @@ app.post('/api/admin/withdrawals/delete', requireAdmin, async (req, res) => {
       console.error(`[withdrawals/delete] withdrawal NOT FOUND id=${withdrawalId}`);
       return res.status(404).json({ success: false, error: 'Withdrawal not found' });
     }
+    const sending = payoutsInFlight.has(String(w.id)) || (await ensureBulkSchema().then(() => true, () => false) &&
+      (await dbQuery(`SELECT 1 FROM bulk_pay_items WHERE withdrawal_id = $1 AND state = 'sending' LIMIT 1`, [String(w.id)])).rows.length > 0);
+    if (sending) return res.status(409).json({ success: false, error: 'Withdrawal payout is in progress' });
     await dbQuery('DELETE FROM withdrawals WHERE id = $1', [w.id]);
     console.log(`[withdrawals/delete] withdrawal ${withdrawalId} deleted`);
     res.json({ success: true });
@@ -826,6 +875,10 @@ app.post('/api/admin/withdrawals/pay-all', requireAdmin, async (req, res) => {
   try {
     const { status } = req.body;
     const target = ['pending', 'failed'].includes(status) ? status : 'pending';
+    if (await ensureBulkSchema().then(() => true, () => false)) {
+      const active = await dbQuery(`SELECT id FROM bulk_pay_jobs WHERE status = 'running' LIMIT 1`);
+      if (active.rows[0]) return res.status(409).json({ success: false, error: 'Bulk payout is running, wait for it to finish' });
+    }
     const result = await dbQuery('SELECT * FROM withdrawals WHERE status = $1 LIMIT 200', [target]);
     const list = result.rows;
     if (!list || !list.length) {
@@ -962,43 +1015,449 @@ app.post('/api/admin/create-promo', requireAdmin, async (req, res) => {
 app.post('/api/admin/presale/list', requireAdmin, async (req, res) => {
   try {
     const { sort, limit } = req.body || {};
-    const lim = Math.min(parseInt(limit) || 10, 500);
-    const order = sort === 'highest' ? 'amount_kop DESC' : 'created_at DESC';
-    const result = await dbQuery(
-      `SELECT p.*, u.first_name, u.username FROM presale_purchases p LEFT JOIN users u ON p.user_id::bigint = u.id ORDER BY ${order} LIMIT $1`,
-      [lim]
-    );
+    const order = sort === 'highest' ? 'p.amount_kop DESC NULLS LAST, p.created_at DESC' : 'p.created_at DESC NULLS LAST';
+    let sql = `SELECT p.*, u.first_name, u.username, u.photo_url, u.wallet_address
+      FROM presale_purchases p
+      LEFT JOIN users u ON p.user_id::text = u.id::text
+      ORDER BY ${order}`;
+    const params = [];
+    if (sort !== 'all') {
+      sql += ' LIMIT $1';
+      params.push(Math.max(1, parseInt(limit) || 10));
+    }
+    const result = await dbQuery(sql, params);
     res.json({ success: true, data: result.rows || [] });
   } catch (e) { logError('/api/admin/presale/list', e); res.status(500).json({ success: false, error: e.message }); }
 });
 
+app.post('/api/admin/check-withdrawals', requireAdmin, async (req, res) => {
+  const startedAt = Date.now();
+  const result = await checkPendingWithdrawals();
+  res.json({ ...result, duration_ms: Date.now() - startedAt, triggered_at: new Date().toISOString() });
+});
+
+const BULK_MIN_AMOUNT = 0.001;
+const BULK_DELAY_MS = 1000;
+const BULK_LEASE_MS = 2 * 60 * 1000;
+const BULK_TIMEOUT_MS = 30 * 1000;
+const BULK_MAX_CONSECUTIVE_FAILS = 3;
+const BULK_WORKER_ID = crypto.randomBytes(8).toString('hex');
+const DB_NOW_MS = '(EXTRACT(EPOCH FROM clock_timestamp()) * 1000)::bigint';
+
+let bulkSchemaReady = null;
+let bulkFilterSql = null;
+let bulkWorkerRunning = false;
+let bulkShuttingDown = false;
+
+function ensureBulkSchema() {
+  if (!bulkSchemaReady) {
+    bulkSchemaReady = (async () => {
+      await dbQuery(`CREATE TABLE IF NOT EXISTS bulk_pay_jobs (
+        id SERIAL PRIMARY KEY,
+        status TEXT NOT NULL DEFAULT 'running',
+        total INTEGER NOT NULL DEFAULT 0,
+        total_amount NUMERIC NOT NULL DEFAULT 0,
+        worker TEXT,
+        lease_until BIGINT NOT NULL DEFAULT 0,
+        stop_reason TEXT,
+        created_at BIGINT NOT NULL,
+        finished_at BIGINT
+      )`);
+      await dbQuery(`CREATE UNIQUE INDEX IF NOT EXISTS bulk_pay_jobs_one_running ON bulk_pay_jobs ((status)) WHERE status = 'running'`);
+      await dbQuery(`CREATE TABLE IF NOT EXISTS bulk_pay_items (
+        id SERIAL PRIMARY KEY,
+        job_id INTEGER NOT NULL REFERENCES bulk_pay_jobs(id) ON DELETE CASCADE,
+        withdrawal_id TEXT NOT NULL,
+        user_id TEXT,
+        amount NUMERIC NOT NULL DEFAULT 0,
+        state TEXT NOT NULL DEFAULT 'queued',
+        error TEXT,
+        updated_at BIGINT,
+        UNIQUE (job_id, withdrawal_id)
+      )`);
+      await dbQuery(`CREATE INDEX IF NOT EXISTS bulk_pay_items_state_idx ON bulk_pay_items (job_id, state)`);
+      await dbQuery(`CREATE INDEX IF NOT EXISTS bulk_pay_items_wd_idx ON bulk_pay_items (withdrawal_id)`);
+      const col = await dbQuery(
+        `SELECT 1 FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'withdrawals' AND column_name = 'currency' LIMIT 1`
+      );
+      bulkFilterSql = `status = 'pending' AND gram_amount > ${BULK_MIN_AMOUNT}
+        AND (tx_id IS NULL OR tx_id::text IN ('', 'MANUAL', 'N/A'))` +
+        (col.rows.length ? ` AND UPPER(COALESCE(currency::text, 'GRAM')) <> 'KOP'` : '');
+    })().catch(e => { bulkSchemaReady = null; throw e; });
+  }
+  return bulkSchemaReady;
+}
+
+async function isWithdrawalHeldByBulk(id) {
+  try {
+    await ensureBulkSchema();
+  } catch (e) {
+    logError('bulk schema', e);
+    return false;
+  }
+  const r = await dbQuery(
+    `SELECT 1 FROM bulk_pay_items i JOIN withdrawals w ON w.id::text = i.withdrawal_id
+     WHERE i.withdrawal_id = $1 AND i.state IN ('sending', 'review') AND w.status = 'processing' LIMIT 1`,
+    [String(id)]
+  );
+  return r.rows.length > 0;
+}
+
+async function withTransaction(fn) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const out = await fn(client);
+    await client.query('COMMIT');
+    return out;
+  } catch (e) {
+    try { await client.query('ROLLBACK'); } catch {}
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+async function retryDb(fn, attempts = 4) {
+  let lastErr;
+  for (let i = 0; i < attempts; i++) {
+    try { return await fn(); } catch (e) {
+      lastErr = e;
+      await new Promise(r => setTimeout(r, 500 * (i + 1)));
+    }
+  }
+  throw lastErr;
+}
+
+async function finishBulkItem(item, state, error, wd) {
+  await retryDb(() => withTransaction(async (c) => {
+    if (wd) {
+      await c.query(
+        'UPDATE withdrawals SET status = $1, tx_id = COALESCE($2, tx_id), tx_hash = COALESCE($3, tx_hash) WHERE id = $4',
+        [wd.status, wd.tx_id || null, wd.tx_hash || null, item.withdrawal_id]
+      );
+    }
+    await c.query(
+      `UPDATE bulk_pay_items SET state = $1, error = $2, updated_at = ${DB_NOW_MS} WHERE id = $3`,
+      [state, error ? String(error).slice(0, 300) : null, item.id]
+    );
+  }));
+}
+
+async function sendBulkPayoutRequest(oxa, payload) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), BULK_TIMEOUT_MS);
+  try {
+    const response = await fetch(`${oxa.baseUrl}/payout`, {
+      method: 'POST',
+      headers: { 'payout_api_key': oxa.apiKey, 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: ctrl.signal
+    });
+    const text = await response.text();
+    let result = null;
+    try { result = JSON.parse(text); } catch {}
+    const http = response.status;
+    if (response.ok && result && result.status === 200) return { outcome: 'ok', result };
+    const code = Number(result?.status) || http;
+    const reason = result ? describePayoutError(result.error || result.message || `HTTP ${http}`) : `HTTP ${http}`;
+    if (!result || http >= 500 || code >= 500 || http === 408 || http === 409 || (response.ok && !result.status)) {
+      return { outcome: 'unknown', reason };
+    }
+    if (http === 429 || code === 429) return { outcome: 'retry', reason };
+    if (http === 401 || http === 403 || code === 401 || code === 403 ||
+        /insufficient|balance|api.?key|unauthori|forbidden|not enough/i.test(reason + ' ' + (result.message || ''))) {
+      return { outcome: 'halt', reason };
+    }
+    return { outcome: 'rejected', reason };
+  } catch (e) {
+    return { outcome: 'unknown', reason: e.name === 'AbortError' ? 'OxaPay timeout' : describePayoutError(e) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function executeBulkPayout(w, { item }) {
+  if (!w.wallet || !w.wallet.startsWith('UQ') || w.wallet.length < 20) {
+    await finishBulkItem(item, 'failed', 'invalid wallet', { status: 'failed' });
+    return { ok: false, kind: 'invalid', reason: 'invalid wallet' };
+  }
+  const amount = safeFloat(w.gram_amount, 5);
+  if (!amount || amount <= 0) {
+    await finishBulkItem(item, 'failed', 'invalid amount', { status: 'failed' });
+    return { ok: false, kind: 'invalid', reason: 'invalid amount' };
+  }
+  let oxa;
+  try { oxa = getOxaPay(); } catch (e) {
+    await finishBulkItem(item, 'cancelled', e.message, { status: 'pending' });
+    return { ok: false, kind: 'halt', reason: e.message };
+  }
+  const payload = {
+    address: w.wallet,
+    amount,
+    currency: 'GRAM',
+    network: 'TON',
+    description: `KOP payout #${w.id} for user ${w.user_id}`
+  };
+  let r = await sendBulkPayoutRequest(oxa, payload);
+  for (let i = 0; i < 2 && r.outcome === 'retry'; i++) {
+    await renewBulkLease(item.job_id);
+    await new Promise(res => setTimeout(res, 10000));
+    r = await sendBulkPayoutRequest(oxa, payload);
+  }
+  if (r.outcome === 'ok') {
+    const trackId = r.result?.data?.track_id || r.result?.track_id || 'N/A';
+    const status = r.result?.data?.status || r.result?.status || 'processing';
+    const txHash = r.result?.data?.tx_hash || r.result?.tx_hash || null;
+    if (['failed', 'rejected', 'canceled', 'cancelled'].includes(String(status).toLowerCase())) {
+      console.error(`[bulk-pay] #${w.id} payout ${status} track=${trackId}`);
+      await finishBulkItem(item, 'failed', `OxaPay status: ${status}`, { status: 'failed', tx_id: String(trackId), tx_hash: txHash });
+      return { ok: false, kind: 'rejected', reason: `OxaPay status: ${status}` };
+    }
+    console.log(`[bulk-pay] #${w.id} sent ${amount} GRAM track=${trackId}`);
+    await finishBulkItem(item, 'paid', null, {
+      status: status === 'processing' ? 'processing' : 'completed',
+      tx_id: String(trackId),
+      tx_hash: txHash
+    });
+    return { ok: true, trackId, txHash, status };
+  }
+  console.error(`[bulk-pay] #${w.id} ${r.outcome}: ${r.reason}`);
+  if (r.outcome === 'rejected') {
+    await finishBulkItem(item, 'failed', r.reason, { status: 'failed' });
+    return { ok: false, kind: 'rejected', reason: r.reason };
+  }
+  if (r.outcome === 'halt' || r.outcome === 'retry') {
+    await finishBulkItem(item, 'cancelled', r.reason, { status: 'pending' });
+    return { ok: false, kind: 'halt', reason: r.reason };
+  }
+  await finishBulkItem(item, 'review', r.reason, null);
+  return { ok: false, kind: 'halt', reason: `Unconfirmed payout #${w.id}: ${r.reason}` };
+}
+
+async function renewBulkLease(jobId) {
+  const r = await dbQuery(
+    `UPDATE bulk_pay_jobs SET worker = $1, lease_until = ${DB_NOW_MS} + $2
+     WHERE id = $3 AND status = 'running' AND (worker = $1 OR worker IS NULL OR lease_until < ${DB_NOW_MS}) RETURNING id`,
+    [BULK_WORKER_ID, BULK_LEASE_MS, jobId]
+  );
+  return r.rows.length > 0;
+}
+
+async function finishBulkJob(jobId, status, reason = null) {
+  await withTransaction(async (c) => {
+    await c.query(
+      `UPDATE bulk_pay_items SET state = 'cancelled', updated_at = ${DB_NOW_MS} WHERE job_id = $1 AND state = 'queued'`,
+      [jobId]
+    );
+    await c.query(
+      `UPDATE bulk_pay_jobs SET status = $1, stop_reason = $2, finished_at = ${DB_NOW_MS}, worker = NULL, lease_until = 0 WHERE id = $3`,
+      [status, reason ? String(reason).slice(0, 300) : null, jobId]
+    );
+  });
+}
+
+async function claimBulkItem(item) {
+  return withTransaction(async (c) => {
+    const job = await c.query(
+      `SELECT id FROM bulk_pay_jobs WHERE id = $1 AND status = 'running' AND worker = $2 FOR UPDATE`,
+      [item.job_id, BULK_WORKER_ID]
+    );
+    if (!job.rows[0]) return { lost: true };
+    const locked = await c.query(`SELECT state FROM bulk_pay_items WHERE id = $1 FOR UPDATE`, [item.id]);
+    if (locked.rows[0]?.state !== 'queued') return { w: null };
+    const claim = await c.query(
+      `UPDATE withdrawals SET status = 'processing' WHERE id = $1 AND ${bulkFilterSql} RETURNING *`,
+      [item.withdrawal_id]
+    );
+    const w = claim.rows[0] || null;
+    if (w) {
+      await c.query(
+        `UPDATE bulk_pay_items SET state = 'sending', amount = $1, updated_at = ${DB_NOW_MS} WHERE id = $2`,
+        [safeFloat(w.gram_amount, 5), item.id]
+      );
+    } else {
+      await c.query(
+        `UPDATE bulk_pay_items SET state = 'skipped', error = 'No longer pending', updated_at = ${DB_NOW_MS} WHERE id = $1`,
+        [item.id]
+      );
+    }
+    return { w };
+  });
+}
+
+async function runBulkWorker() {
+  if (bulkWorkerRunning || bulkShuttingDown) return;
+  bulkWorkerRunning = true;
+  try {
+    await ensureBulkSchema();
+    const jr = await dbQuery(`SELECT * FROM bulk_pay_jobs WHERE status = 'running' ORDER BY id LIMIT 1`);
+    const job = jr.rows[0];
+    if (!job) return;
+    if (!(await renewBulkLease(job.id))) return;
+    console.log(`[bulk-pay] worker started for job #${job.id}`);
+
+    const stale = await dbQuery(
+      `UPDATE bulk_pay_items SET state = 'review', error = 'Interrupted during payout', updated_at = ${DB_NOW_MS}
+       WHERE job_id = $1 AND state = 'sending' RETURNING withdrawal_id`,
+      [job.id]
+    );
+    if (stale.rows.length) console.error(`[bulk-pay] needs review: ${stale.rows.map(r => '#' + r.withdrawal_id).join(', ')}`);
+
+    let consecutiveFails = 0;
+    while (!bulkShuttingDown) {
+      if (!(await renewBulkLease(job.id))) return;
+      const next = await dbQuery(
+        `SELECT * FROM bulk_pay_items WHERE job_id = $1 AND state = 'queued' ORDER BY id LIMIT 1`,
+        [job.id]
+      );
+      const item = next.rows[0];
+      if (!item) {
+        await finishBulkJob(job.id, 'completed');
+        console.log(`[bulk-pay] job #${job.id} completed`);
+        return;
+      }
+      const claimed = await claimBulkItem(item);
+      if (claimed.lost) return;
+      if (!claimed.w) continue;
+
+      const result = await processWithdrawalPayout(claimed.w, { bulk: true, item });
+      if (result.skipped) {
+        await finishBulkItem(item, 'review', result.reason, null);
+        continue;
+      }
+      if (result.ok) consecutiveFails = 0;
+      else if (result.kind === 'halt') { await finishBulkJob(job.id, 'stopped', result.reason); return; }
+      else if (result.kind === 'rejected') {
+        consecutiveFails++;
+        if (consecutiveFails >= BULK_MAX_CONSECUTIVE_FAILS) {
+          await finishBulkJob(job.id, 'stopped', `${consecutiveFails} consecutive failures: ${result.reason}`);
+          return;
+        }
+      }
+      await new Promise(r => setTimeout(r, BULK_DELAY_MS));
+    }
+    await dbQuery(`UPDATE bulk_pay_jobs SET worker = NULL, lease_until = 0 WHERE id = $1 AND worker = $2`, [job.id, BULK_WORKER_ID]);
+  } catch (e) {
+    logError('bulk-pay worker', e);
+  } finally {
+    bulkWorkerRunning = false;
+  }
+}
+
+async function getEligibleSummary() {
+  const r = await dbQuery(`SELECT COUNT(*)::int AS count, COALESCE(SUM(gram_amount), 0) AS total FROM withdrawals WHERE ${bulkFilterSql}`);
+  return { count: r.rows[0]?.count || 0, total: safeFloat(r.rows[0]?.total, 5) };
+}
+
+async function getBulkJobStatus() {
+  const jr = await dbQuery(`SELECT * FROM bulk_pay_jobs ORDER BY (status = 'running') DESC, id DESC LIMIT 1`);
+  const job = jr.rows[0];
+  if (!job) return null;
+  const sr = await dbQuery(
+    `SELECT state, COUNT(*)::int AS n, COALESCE(SUM(amount), 0) AS amount FROM bulk_pay_items WHERE job_id = $1 GROUP BY state`,
+    [job.id]
+  );
+  const n = { queued: 0, sending: 0, paid: 0, failed: 0, skipped: 0, review: 0, cancelled: 0 };
+  let paidAmount = 0;
+  for (const row of sr.rows) {
+    n[row.state] = row.n;
+    if (row.state === 'paid') paidAmount = safeFloat(row.amount, 5);
+  }
+  const issues = await dbQuery(
+    `SELECT withdrawal_id, state, error FROM bulk_pay_items WHERE job_id = $1 AND state IN ('failed', 'review') ORDER BY id DESC LIMIT 10`,
+    [job.id]
+  );
+  return {
+    id: job.id,
+    status: job.status,
+    total: job.total,
+    total_amount: safeFloat(job.total_amount, 5),
+    processed: n.paid + n.failed + n.skipped + n.review,
+    paid: n.paid,
+    failed: n.failed,
+    skipped: n.skipped,
+    review: n.review,
+    cancelled: n.cancelled,
+    remaining: n.queued + n.sending,
+    paid_amount: paidAmount,
+    stop_reason: job.stop_reason,
+    created_at: Number(job.created_at),
+    finished_at: job.finished_at ? Number(job.finished_at) : null,
+    issues: issues.rows
+  };
+}
+
 app.post('/api/admin/eligible-count', requireAdmin, async (req, res) => {
   try {
-    const result = await dbQuery("SELECT COUNT(*)::int AS count FROM users WHERE gram_balance > 0.001 AND wallet_address IS NOT NULL AND wallet_address LIKE 'UQ%'");
-    res.json({ success: true, count: result.rows[0]?.count || 0 });
+    await ensureBulkSchema();
+    const s = await getEligibleSummary();
+    res.json({ success: true, count: s.count, total: s.total, job: await getBulkJobStatus() });
   } catch (e) { logError('/api/admin/eligible-count', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/bulk-pay/status', requireAdmin, async (req, res) => {
+  try {
+    await ensureBulkSchema();
+    const job = await getBulkJobStatus();
+    if (job && job.status === 'running') runBulkWorker();
+    const s = await getEligibleSummary();
+    res.json({ success: true, count: s.count, total: s.total, job });
+  } catch (e) { logError('/api/admin/bulk-pay/status', e); res.status(500).json({ success: false, error: e.message }); }
 });
 
 app.post('/api/admin/bulk-pay/eligible', requireAdmin, async (req, res) => {
   try {
-    const result = await dbQuery("SELECT id, gram_balance, wallet_address FROM users WHERE gram_balance > 0.001 AND wallet_address IS NOT NULL AND wallet_address LIKE 'UQ%'");
-    const users = result.rows || [];
-    if (!users.length) return res.json({ success: true, total: 0, processed: 0, results: [] });
-    const results = [];
-    for (const u of users) {
-      try {
-        const insertResult = await dbQuery(
-          `INSERT INTO withdrawals (user_id, amount, gram_amount, fees, wallet, status, timestamp, currency) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
-          [u.id, u.gram_balance, u.gram_balance, 0, u.wallet_address, 'pending', Date.now(), 'GRAM']
+    await ensureBulkSchema();
+    try { getOxaPay(); } catch (e) { return res.status(400).json({ success: false, error: e.message }); }
+    let jobId;
+    try {
+      jobId = await withTransaction(async (c) => {
+        const ins = await c.query(`INSERT INTO bulk_pay_jobs (status, created_at) VALUES ('running', ${DB_NOW_MS}) RETURNING id`);
+        const id = ins.rows[0].id;
+        await c.query(
+          `INSERT INTO bulk_pay_items (job_id, withdrawal_id, user_id, amount, updated_at)
+           SELECT $1, id::text, user_id::text, gram_amount, ${DB_NOW_MS} FROM withdrawals WHERE ${bulkFilterSql} ORDER BY timestamp ASC, id ASC`,
+          [id]
         );
-        await dbQuery('UPDATE users SET gram_balance = 0 WHERE id = $1', [u.id]);
-        results.push({ userId: u.id, ok: true, withdrawalId: insertResult.rows[0]?.id });
-      } catch (e) {
-        results.push({ userId: u.id, ok: false, error: e.message });
-      }
+        const upd = await c.query(
+          `UPDATE bulk_pay_jobs SET
+             total = (SELECT COUNT(*) FROM bulk_pay_items WHERE job_id = $1),
+             total_amount = (SELECT COALESCE(SUM(amount), 0) FROM bulk_pay_items WHERE job_id = $1)
+           WHERE id = $1 RETURNING total`,
+          [id]
+        );
+        if (!upd.rows[0].total) { const err = new Error('No eligible pending withdrawals'); err.empty = true; throw err; }
+        return id;
+      });
+    } catch (e) {
+      if (e.code === '23505') return res.status(409).json({ success: false, error: 'A bulk payout is already running' });
+      if (e.empty) return res.status(400).json({ success: false, error: e.message });
+      throw e;
     }
-    res.json({ success: true, total: users.length, processed: results.filter(r => r.ok).length, results });
+    console.log(`[bulk-pay] job #${jobId} created`);
+    runBulkWorker();
+    res.json({ success: true, job: await getBulkJobStatus() });
   } catch (e) { logError('/api/admin/bulk-pay/eligible', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+app.post('/api/admin/bulk-pay/stop', requireAdmin, async (req, res) => {
+  try {
+    await ensureBulkSchema();
+    const jr = await dbQuery(`SELECT id FROM bulk_pay_jobs WHERE status = 'running' LIMIT 1`);
+    if (jr.rows[0]) await finishBulkJob(jr.rows[0].id, 'stopped', 'Stopped by admin');
+    res.json({ success: true, job: await getBulkJobStatus() });
+  } catch (e) { logError('/api/admin/bulk-pay/stop', e); res.status(500).json({ success: false, error: e.message }); }
+});
+
+setTimeout(() => runBulkWorker(), 3000);
+setInterval(() => runBulkWorker(), 30 * 1000);
+process.on('SIGTERM', () => {
+  bulkShuttingDown = true;
+  const started = Date.now();
+  const t = setInterval(() => {
+    if (!bulkWorkerRunning || Date.now() - started > 20000) { clearInterval(t); process.exit(0); }
+  }, 300);
 });
 
 app.get('/api/health', (req, res) => res.json({ status: 'ok', timestamp: Date.now() }));
